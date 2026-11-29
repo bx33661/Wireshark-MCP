@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Literal
+
+logger = logging.getLogger("wireshark_mcp")
 
 ToolRequirement = Literal["required", "recommended", "optional"]
 
@@ -42,7 +45,17 @@ WIRESHARK_CAPTURE_BACKEND_ENV = "WIRESHARK_MCP_CAPTURE_BACKEND"
 
 def capture_backend_forced_to_tshark() -> bool:
     """Return True when the user asked for tshark as the live capture backend."""
-    return os.environ.get(WIRESHARK_CAPTURE_BACKEND_ENV, "").strip().lower() == "tshark"
+    raw = os.environ.get(WIRESHARK_CAPTURE_BACKEND_ENV, "").strip()
+    if not raw:
+        return False
+    normalized = raw.lower()
+    if normalized == "tshark":
+        return True
+    if normalized != "dumpcap":
+        logger.warning(
+            "Ignoring unrecognized %s=%r; expected 'tshark' or 'dumpcap'", WIRESHARK_CAPTURE_BACKEND_ENV, raw
+        )
+    return False
 
 
 WIRESHARK_TOOL_ORDER = tuple(WIRESHARK_TOOL_ENV_VARS.keys())

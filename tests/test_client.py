@@ -811,11 +811,16 @@ class TestSuiteBehavior:
         assert mock_client._last_cmd[0] == "tshark"
 
     @pytest.mark.asyncio
-    async def test_capture_backend_env_dumpcap_or_unknown_keeps_default(self, mock_client, monkeypatch) -> None:
-        for value in ("dumpcap", "bogus"):
-            monkeypatch.setenv("WIRESHARK_MCP_CAPTURE_BACKEND", value)
+    async def test_capture_backend_env_dumpcap_or_unknown_keeps_default(self, mock_client, monkeypatch, caplog) -> None:
+        monkeypatch.setenv("WIRESHARK_MCP_CAPTURE_BACKEND", "dumpcap")
+        await mock_client.list_interfaces()
+        assert mock_client._last_cmd[0] == "dumpcap"
+
+        with caplog.at_level("WARNING", logger="wireshark_mcp"):
+            monkeypatch.setenv("WIRESHARK_MCP_CAPTURE_BACKEND", "bogus")
             await mock_client.list_interfaces()
             assert mock_client._last_cmd[0] == "dumpcap"
+        assert "WIRESHARK_MCP_CAPTURE_BACKEND" in caplog.text
 
     @pytest.mark.asyncio
     async def test_capture_prefers_dumpcap_when_available(self, mock_client) -> None:
