@@ -4,12 +4,102 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import TYPE_CHECKING, Any
 
 from ._typing import FieldRowConsumer, FieldStreamResult, _ClientProtocol
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+_PREF_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$")
+_BLOCKED_PREF_MODULES = frozenset({"uat", "gui", "capture", "console", "extcap", "nameres", "statistics"})
+_BLOCKED_PREF_SUFFIXES = (
+    ".file",
+    "_file",
+    "logfile",
+    "filename",
+    ".dir",
+    "_dir",
+    ".dirs",
+    "_dirs",
+    ".path",
+    "_path",
+    ".paths",
+    "_paths",
+    "networkpath",
+    "configpath",
+    ".folder",
+    "_folder",
+    "dirname",
+    "pathname",
+    ".binary",
+    "_binary",
+    ".config",
+    "_config",
+    ".profile",
+    "_profile",
+    ".script",
+    "_script",
+    "command",
+    "_cmd",
+    ".cmd",
+    "database",
+    "_db",
+    ".db",
+    "plugin",
+    "keylog",
+    "exec",
+    "executable",
+)
+
+
+def _validate_protocol_pref(pref: str) -> dict[str, Any]:
+    """Validate a Wireshark ``-o`` dissector preference override against file/exec prefs."""
+    if not pref or any(ch in pref for ch in ("\x00", "\r", "\n")):
+        return {
+            "success": False,
+            "error": {"type": "InvalidParameter", "message": "Invalid protocol preference string"},
+        }
+
+    key, sep, _value = pref.partition(":")
+    if not sep or not key:
+        return {
+            "success": False,
+            "error": {
+                "type": "InvalidParameter",
+                "message": "Invalid protocol preference format. Expected 'protocol.setting:VALUE'.",
+            },
+        }
+
+    key_lower = key.lower()
+    if key != key.strip() or key_lower == "uat" or key_lower.startswith("uat."):
+        return {
+            "success": False,
+            "error": {"type": "InvalidParameter", "message": f"Disallowed protocol preference: {key}"},
+        }
+
+    if not _PREF_KEY_RE.fullmatch(key):
+        return {
+            "success": False,
+            "error": {"type": "InvalidParameter", "message": f"Invalid protocol preference key: {key}"},
+        }
+
+    module = key_lower.split(".", 1)[0]
+    if module in _BLOCKED_PREF_MODULES or key_lower.endswith(_BLOCKED_PREF_SUFFIXES):
+        return {
+            "success": False,
+            "error": {
+                "type": "PermissionDenied",
+                "message": (
+                    f"Preference '{key}' is disallowed via wireshark_set_protocol_prefs; "
+                    "use dedicated tools for keylogs or file paths."
+                ),
+            },
+        }
+
+    return {"success": True}
 
 
 class ExtractionMixin(_ClientProtocol):
@@ -31,7 +121,7 @@ class ExtractionMixin(_ClientProtocol):
         if not validation["success"]:
             return json.dumps(validation)
 
-        cmd = [self.tshark_path, "-r", pcap_file, "-T", "fields"]
+        cmd = [self.tshark_path, "-r", self._safe_cli_path(pcap_file), "-T", "fields"]
         for f in fields:
             cmd.extend(["-e", f])
         if display_filter:
@@ -74,7 +164,7 @@ class ExtractionMixin(_ClientProtocol):
             error = validation.get("error")
             return {"success": False, "error": error if isinstance(error, dict) else {"message": str(error)}}
 
-        cmd = [self.tshark_path, "-n", "-r", pcap_file, "-T", "fields"]
+        cmd = [self.tshark_path, "-n", "-r", self._safe_cli_path(pcap_file), "-T", "fields"]
         for field in fields:
             cmd.extend(["-e", field])
         if display_filter:
@@ -91,21 +181,21 @@ class ExtractionMixin(_ClientProtocol):
         timeout: int,
         max_bytes: int,
     ) -> dict[str, Any]:
-        """Write unquoted tab-separated field rows for every packet to ``dest``.
+        """Write RFC-4180 double-quoted tab-separated field rows for every packet to ``dest``.
 
-        The capture index loads this file in bulk. Quoting is off because tshark
-        does not escape embedded quotes; the loader treats tabs as the only
-        delimiter, which matches how streamed rows are split.
+        The capture index loads this file in bulk with ``quote=d`` so present-empty
+        fields (``""``), absent fields (unquoted empty), and embedded quotes
+        (``""``) remain distinguishable.
         """
         validation = self._validate_file(pcap_file)
         if not validation["success"]:
             return validation
 
-        cmd = [self.tshark_path, "-n", "-r", pcap_file, "-T", "fields"]
+        cmd = [self.tshark_path, "-n", "-r", self._safe_cli_path(pcap_file), "-T", "fields"]
         for field in fields:
             cmd.extend(["-e", field])
-        cmd.extend(["-E", "header=y", "-E", "separator=/t", "-E", "aggregator=,", "-E", "quote=n"])
-        return await self._run_to_file(cmd, dest, timeout=timeout, max_bytes=max_bytes)
+        cmd.extend(["-E", "header=y", "-E", "separator=/t", "-E", "aggregator=,", "-E", "quote=d"])
+        return await self._run_to_file(cmd, dest, timeout=timeout, max_bytes=max_bytes, min_lines=2)
 
     async def export_objects(self, pcap_file: str, protocol: str, dest_dir: str) -> str:
         """Export Objects (--export-objects protocol,dest_dir)."""
@@ -117,17 +207,18 @@ class ExtractionMixin(_ClientProtocol):
         if not proto_validation["success"]:
             return json.dumps(proto_validation)
 
-        output_validation = self._validate_output_path(dest_dir)
+        output_validation = self._validate_output_dir(dest_dir)
         if not output_validation["success"]:
             return json.dumps(output_validation)
 
-        os.makedirs(dest_dir, exist_ok=True)
+        safe_dest = self._safe_cli_path(dest_dir)
+        os.makedirs(safe_dest, exist_ok=True)
         cmd = [
             self.tshark_path,
             "-r",
-            pcap_file,
+            self._safe_cli_path(pcap_file),
             "--export-objects",
-            f"{protocol},{dest_dir}",
+            f"{protocol},{safe_dest}",
         ]
         return await self._run_command(cmd)
 
@@ -144,29 +235,60 @@ class ExtractionMixin(_ClientProtocol):
         if not validation["success"]:
             return json.dumps(validation)
 
+        if search_type not in {"string", "regex", "hex"}:
+            return json.dumps(
+                {
+                    "success": False,
+                    "error": {
+                        "type": "InvalidParameter",
+                        "message": f"Invalid search_type: {search_type}. Use 'string', 'regex', or 'hex'.",
+                    },
+                }
+            )
+
         display_filter = ""
 
-        if scope == "bytes":
-            if search_type == "hex":
-                display_filter = f"frame contains {match_pattern}"
+        if search_type == "hex" and scope in ("bytes", "details"):
+            cleaned_hex = match_pattern.strip()
+            if not re.fullmatch(r"^[0-9A-Fa-f]{2}(?:[:\s-]?[0-9A-Fa-f]{2})*$", cleaned_hex):
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error": {
+                            "type": "InvalidParameter",
+                            "message": f"Invalid hex pattern: {match_pattern}",
+                        },
+                    }
+                )
+            norm_hex = re.sub(r"[\s-]+", ":", cleaned_hex)
+            display_filter = f"frame contains {norm_hex}"
+
+        elif scope == "bytes":
+            if search_type == "regex":
+                escaped_regex = match_pattern.replace("\\", "\\\\").replace('"', '\\"')
+                display_filter = f'frame matches "{escaped_regex}"'
             else:
                 safe_pattern = match_pattern.replace("\\", "\\\\").replace('"', '\\"')
                 display_filter = f'frame contains "{safe_pattern}"'
 
         elif scope == "details":
-            if search_type == "regex":
-                display_filter = f'frame matches "{match_pattern}"'
-            else:
-                import re
-
-                safe_pattern = re.escape(match_pattern)
-                display_filter = f'frame matches "{safe_pattern}"'
+            raw_pattern = match_pattern if search_type == "regex" else re.escape(match_pattern)
+            escaped_pattern = raw_pattern.replace("\\", "\\\\").replace('"', '\\"')
+            display_filter = f'frame matches "{escaped_pattern}"'
 
         elif scope == "filter":
             display_filter = match_pattern
 
         else:
-            return json.dumps({"success": False, "error": f"Invalid scope: {scope}. Use 'bytes' or 'details'."})
+            return json.dumps(
+                {
+                    "success": False,
+                    "error": {
+                        "type": "InvalidParameter",
+                        "message": f"Invalid scope: {scope}. Use 'bytes', 'details', or 'filter'.",
+                    },
+                }
+            )
 
         return await self.get_packet_list(pcap_file, limit=limit, display_filter=display_filter)
 
@@ -189,14 +311,35 @@ class ExtractionMixin(_ClientProtocol):
         if not proto_validation["success"]:
             return json.dumps(proto_validation)
 
+        mode_norm = mode.lower()
+        valid_modes = {"ascii", "ebcdic", "hex", "raw", "utf-8", "yaml"}
+        if mode_norm not in valid_modes:
+            return json.dumps(
+                {
+                    "success": False,
+                    "error": {
+                        "type": "InvalidParameter",
+                        "message": f"Invalid follow stream mode: {mode}",
+                        "details": f"Valid options: {', '.join(sorted(valid_modes))}",
+                    },
+                }
+            )
+
+        proto_norm = protocol.lower()
+        follow_spec = (
+            f"follow,{proto_norm},{mode_norm},{stream_index},0"
+            if proto_norm == "http2"
+            else f"follow,{proto_norm},{mode_norm},{stream_index}"
+        )
+
         raw = await self._run_command(
             [
                 self.tshark_path,
                 "-r",
-                pcap_file,
+                self._safe_cli_path(pcap_file),
                 "-q",
                 "-z",
-                f"follow,{protocol},{mode},{stream_index}",
+                follow_spec,
             ],
             limit_lines=0,
             offset_lines=0,
@@ -227,9 +370,12 @@ class ExtractionMixin(_ClientProtocol):
 
         if truncated:
             remaining = total_lines - (offset_lines + limit_lines)
-            final_output += f"\n\n[Displaying {limit_lines} lines. {remaining} more lines available. Use offset={offset_lines + limit_lines} to see more.]"
+            final_output += (
+                f"\n\n[Displaying {limit_lines} lines. {remaining} more lines available. "
+                f"Use offset_lines={offset_lines + limit_lines} to see more.]"
+            )
 
-        return self._ok(final_output)
+        return self._ok(final_output, truncated=truncated)
 
     async def decrypt_ssl(self, pcap_file: str, keylog_file: str) -> str:
         """Decrypt SSL/TLS using a Keylog file."""
@@ -244,9 +390,9 @@ class ExtractionMixin(_ClientProtocol):
         cmd = [
             self.tshark_path,
             "-r",
-            pcap_file,
+            self._safe_cli_path(pcap_file),
             "-o",
-            f"tls.keylog_file:{keylog_file}",
+            f"tls.keylog_file:{self._safe_cli_path(keylog_file)}",
             "-q",
             "-z",
             "expert",
@@ -268,9 +414,9 @@ class ExtractionMixin(_ClientProtocol):
         cmd = [
             self.tshark_path,
             "-r",
-            pcap_file,
+            self._safe_cli_path(pcap_file),
             "-o",
-            f"tls.keylog_file:{keylog_file}",
+            f"tls.keylog_file:{self._safe_cli_path(keylog_file)}",
             "-T",
             "fields",
             "-e",
@@ -298,8 +444,8 @@ class ExtractionMixin(_ClientProtocol):
             cmd.extend(["-Y", display_filter])
         else:
             cmd.extend(["-Y", "http"])
-        cmd.extend(["-c", str(limit)])
-        return await self._run_command(cmd)
+        limit_lines = limit + 1 if limit > 0 else 0
+        return await self._run_command(cmd, limit_lines=limit_lines, stream_limit=bool(limit_lines))
 
     async def decrypt_wpa_traffic(
         self, pcap_file: str, wpa_keys: list[str], display_filter: str = "", limit: int = 100
@@ -320,7 +466,7 @@ class ExtractionMixin(_ClientProtocol):
                 }
             )
 
-        cmd = [self.tshark_path, "-r", pcap_file, "-o", "wlan.enable_decryption:TRUE"]
+        cmd = [self.tshark_path, "-r", self._safe_cli_path(pcap_file), "-o", "wlan.enable_decryption:TRUE"]
         for key in wpa_keys:
             # The 80211_keys UAT has two columns, so a key must be given as a
             # field-key/field-value pair. Putting everything inside the quoted
@@ -355,8 +501,8 @@ class ExtractionMixin(_ClientProtocol):
         )
         if display_filter:
             cmd.extend(["-Y", display_filter])
-        cmd.extend(["-c", str(limit)])
-        return await self._run_command(cmd)
+        limit_lines = limit + 1 if limit > 0 else 0
+        return await self._run_command(cmd, limit_lines=limit_lines, stream_limit=bool(limit_lines))
 
     async def extract_with_decode_as(
         self, pcap_file: str, decode_rules: list[str], fields: list[str], display_filter: str = "", limit: int = 100
@@ -377,7 +523,7 @@ class ExtractionMixin(_ClientProtocol):
                 }
             )
 
-        cmd = [self.tshark_path, "-r", pcap_file]
+        cmd = [self.tshark_path, "-r", self._safe_cli_path(pcap_file)]
         for rule in decode_rules:
             cmd.extend(["-d", rule])
 
@@ -390,8 +536,8 @@ class ExtractionMixin(_ClientProtocol):
         cmd.extend(["-E", "header=y", "-E", "separator=\t"])
         if display_filter:
             cmd.extend(["-Y", display_filter])
-        cmd.extend(["-c", str(limit)])
-        return await self._run_command(cmd)
+        limit_lines = limit + 1 if limit > 0 else 0
+        return await self._run_command(cmd, limit_lines=limit_lines, stream_limit=bool(limit_lines))
 
     async def extract_with_prefs(
         self, pcap_file: str, prefs: list[str], fields: list[str], display_filter: str = "", limit: int = 100
@@ -412,7 +558,12 @@ class ExtractionMixin(_ClientProtocol):
                 }
             )
 
-        cmd = [self.tshark_path, "-r", pcap_file]
+        for pref in prefs:
+            pref_check = _validate_protocol_pref(pref)
+            if not pref_check["success"]:
+                return json.dumps(pref_check)
+
+        cmd = [self.tshark_path, "-r", self._safe_cli_path(pcap_file)]
         for pref in prefs:
             cmd.extend(["-o", pref])
 
@@ -425,8 +576,8 @@ class ExtractionMixin(_ClientProtocol):
         cmd.extend(["-E", "header=y", "-E", "separator=\t"])
         if display_filter:
             cmd.extend(["-Y", display_filter])
-        cmd.extend(["-c", str(limit)])
-        return await self._run_command(cmd)
+        limit_lines = limit + 1 if limit > 0 else 0
+        return await self._run_command(cmd, limit_lines=limit_lines, stream_limit=bool(limit_lines))
 
     async def extract_kerberos(self, pcap_file: str, limit: int = 100) -> str:
         """Extract Kerberos authentication data."""
@@ -437,7 +588,7 @@ class ExtractionMixin(_ClientProtocol):
         cmd = [
             self.tshark_path,
             "-r",
-            pcap_file,
+            self._safe_cli_path(pcap_file),
             "-Y",
             "kerberos",
             "-T",
@@ -462,7 +613,6 @@ class ExtractionMixin(_ClientProtocol):
             "header=y",
             "-E",
             "separator=\t",
-            "-c",
-            str(limit),
         ]
-        return await self._run_command(cmd)
+        limit_lines = limit + 1 if limit > 0 else 0
+        return await self._run_command(cmd, limit_lines=limit_lines, stream_limit=bool(limit_lines))

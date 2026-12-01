@@ -7,7 +7,9 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -35,6 +37,7 @@ SEPARATE_WORKFLOW = {
 }
 LONG_SEPARATE = {
     "--read-file",
+    "--write-file",
     "--interface",
     "--autostop",
     "--ring-buffer",
@@ -49,6 +52,86 @@ LONG_SEPARATE = {
     "--list-data-link-types",
     "--list-time-stamp-types",
 }
+_SEPARATE_SHORT = {flag[1:] for flag in SEPARATE_WORKFLOW}
+_SHORT_TAKES_ARG = set("YRdTetEojuNzKcCMFBs")
+_LONG_TAKES_ARG = {
+    "--read-filter",
+    "--display-filter",
+    "--decode-as",
+    "--fields",
+    "--format",
+    "--export-type",
+    "--option",
+    "--statistic",
+    "--temp-dir",
+    "--timestamp-format",
+    "--hexdump",
+    "--color",
+    "--enable-protocol",
+    "--disable-protocol",
+    "--disable-heuristic",
+    "--enable-heuristic",
+    "--only-protocols",
+    "--capture-packet-count",
+}
+_BLOCKED_PREF_MODULES = frozenset({"uat", "gui", "capture", "console", "extcap", "nameres", "statistics"})
+_BLOCKED_PREF_SUFFIXES = (
+    ".file",
+    "_file",
+    "logfile",
+    "filename",
+    ".dir",
+    "_dir",
+    ".dirs",
+    "_dirs",
+    ".path",
+    "_path",
+    ".paths",
+    "_paths",
+    "networkpath",
+    "configpath",
+    ".folder",
+    "_folder",
+    "dirname",
+    "pathname",
+    ".binary",
+    "_binary",
+    ".config",
+    "_config",
+    ".profile",
+    "_profile",
+    ".script",
+    "_script",
+    "command",
+    "_cmd",
+    ".cmd",
+    "database",
+    "_db",
+    ".db",
+    "plugin",
+    "keylog",
+    "exec",
+    "executable",
+)
+_PREF_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$")
+
+
+def _validate_pref_arg(pref: str) -> None:
+    if not pref or any(ch in pref for ch in ("\x00", "\r", "\n")):
+        raise ValueError("invalid -o preference")
+    key, sep, _val = pref.partition(":")
+    key_lower = key.lower()
+    if (
+        not sep
+        or not key
+        or key != key.strip()
+        or key_lower == "uat"
+        or key_lower.startswith("uat.")
+        or not _PREF_KEY_RE.fullmatch(key)
+        or key_lower.split(".", 1)[0] in _BLOCKED_PREF_MODULES
+        or key_lower.endswith(_BLOCKED_PREF_SUFFIXES)
+    ):
+        raise ValueError(f"{pref}: disallowed preference; use the separately supervised workflow")
 
 
 def digest(path: Path) -> str:
@@ -59,20 +142,70 @@ def digest(path: Path) -> str:
     return h.hexdigest()
 
 
+def _inspect_tail_args(args: list[str]) -> bool:
+    """Validate offline tail arguments and return whether packet count was capped via ``-c``."""
+    capped_input = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            break
+        if arg.startswith("--") and len(arg) > 2:
+            opt, has_eq, val = arg.partition("=")
+            if opt != "--read-filter" and any(long_opt.startswith(opt) for long_opt in LONG_SEPARATE):
+                raise ValueError(f"{arg}: use the separately supervised capture/export/extension workflow")
+            if opt.startswith("--hexd") and (
+                (has_eq and val == "help") or (not has_eq and args[i + 1 : i + 2] == ["help"])
+            ):
+                raise ValueError("use discovery directly; help output is not a completed offline scan")
+            if "--option".startswith(opt):
+                pref = val if has_eq else (args[i + 1] if i + 1 < len(args) else "")
+                _validate_pref_arg(pref)
+                if not has_eq and i + 1 < len(args):
+                    i += 1
+            elif opt == "--capture-packet-count":
+                capped_input = True
+                if not has_eq and i + 1 < len(args):
+                    i += 1
+            elif not has_eq and any(long_opt.startswith(opt) for long_opt in _LONG_TAKES_ARG) and i + 1 < len(args):
+                i += 1
+            i += 1
+            continue
+
+        if arg.startswith("-") and len(arg) > 1:
+            body = arg[1:]
+            for pos, ch in enumerate(body):
+                if ch in _SEPARATE_SHORT:
+                    raise ValueError(f"{arg}: use the separately supervised capture/export/extension workflow")
+                if ch == "c":
+                    capped_input = True
+                    if pos + 1 == len(body) and i + 1 < len(args):
+                        i += 1
+                    break
+                if ch == "o":
+                    pref = body[pos + 1 :] if pos + 1 < len(body) else (args[i + 1] if i + 1 < len(args) else "")
+                    _validate_pref_arg(pref)
+                    if pos + 1 == len(body) and i + 1 < len(args):
+                        i += 1
+                    break
+                if ch in _SHORT_TAKES_ARG:
+                    if pos + 1 == len(body) and i + 1 < len(args):
+                        i += 1
+                    break
+        i += 1
+    return capped_input
+
+
 def validate_args(args: list[str]) -> None:
-    for arg in args:
-        if (
-            arg.split("=", 1)[0] in LONG_SEPARATE
-            or arg in SEPARATE_WORKFLOW
-            or any(arg.startswith(flag) and len(arg) > 2 for flag in SEPARATE_WORKFLOW)
-        ):
-            raise ValueError(f"{arg}: use the separately supervised capture/export/extension workflow")
-    # No positional capture filter: this helper always supplies an explicit offline input.
-    if any(
-        arg.startswith("--hexdump") and (arg.endswith("=help") or "help" in args[index + 1 : index + 2])
-        for index, arg in enumerate(args)
-    ):
-        raise ValueError("use discovery directly; help output is not a completed offline scan")
+    _inspect_tail_args(args)
+
+
+def _subprocess_kwargs() -> dict[str, int]:
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if flags:
+            return {"creationflags": flags}
+    return {}
 
 
 def run_bounded(argv: list[str], stdout: BinaryIO, stderr: BinaryIO, *, timeout: float, budget: int) -> dict:
@@ -84,7 +217,9 @@ def run_bounded(argv: list[str], stdout: BinaryIO, stderr: BinaryIO, *, timeout:
     overflow = threading.Event()
     io_failed = threading.Event()
     lock = threading.Lock()
-    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process = subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **_subprocess_kwargs()
+    )
 
     def drain(source: BinaryIO, target: BinaryIO) -> None:
         nonlocal used
@@ -114,17 +249,28 @@ def run_bounded(argv: list[str], stdout: BinaryIO, stderr: BinaryIO, *, timeout:
     try:
         while process.poll() is None:
             if overflow.is_set() or io_failed.is_set() or time.monotonic() - start >= timeout:
-                status = "output_limit" if overflow.is_set() else "error" if io_failed.is_set() else "timeout"
+                if io_failed.is_set():
+                    status = "error"
+                elif overflow.is_set():
+                    status = "output_limit"
+                else:
+                    status = "timeout"
                 process.kill()
                 break
             time.sleep(0.01)
     finally:
+        if process.poll() is None:
+            process.kill()
         process.wait()
         for reader in readers:
             reader.join()
-    if overflow.is_set():
+    if io_failed.is_set():
+        status = "error"
+    elif status == "timeout":
+        pass
+    elif overflow.is_set():
         status = "output_limit"
-    elif io_failed.is_set() or (status == "completed" and process.returncode != 0):
+    elif process.returncode != 0:
         status = "error"
     return {
         "status": status,
@@ -160,7 +306,7 @@ def execute(identity: dict, output_dir: Path, *, tshark: str, timeout: float, bu
         changed = digest(capture) != identity["sha256"]
     except OSError:
         changed = True
-    capped_input = any(a == "-c" or a.startswith("-c") and len(a) > 2 for a in tail)
+    capped_input = _inspect_tail_args(tail)
     complete = execution["status"] == "completed" and not changed and not capped_input
     record = {
         "schema_version": 1,

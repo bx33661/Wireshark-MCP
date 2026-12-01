@@ -429,7 +429,7 @@ def test_streamable_http_latest_protocol_discovery_and_tool_execution() -> None:
         assert discovery["id"] == 1
         assert discovery["result"]["supportedVersions"] == [LATEST_PROTOCOL_VERSION]
         assert discovery["result"]["resultType"] == "complete"
-        assert discovery["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["version"] == "4.0.0"
+        assert discovery["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["version"] == server.__version__
 
         # 2. List tools without a session.
         res_tools = client.post(
@@ -618,3 +618,44 @@ def test_real_streamable_http_listening_subprocess() -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=1)
+
+
+def test_cli_parent_flags_not_clobbered_by_serve_subparser() -> None:
+    parser = server._build_parser()
+    args_prefix = parser.parse_args(["--profile", "core", "--port", "9090", "serve"])
+    assert args_prefix.profile == "core"
+    assert args_prefix.port == 9090
+
+    args_suffix = parser.parse_args(["serve", "--profile", "analysis", "--host", "[::1]"])
+    assert args_suffix.profile == "analysis"
+    assert server.normalize_bind_host(args_suffix.host) == "::1"
+
+
+def test_loopback_hosts_and_transport_security() -> None:
+    from starlette.testclient import TestClient
+
+    for loopback in (
+        "127.0.0.1",
+        "127.0.0.2",
+        "LOCALHOST",
+        "localhost.",
+        "[::1]",
+        "0:0:0:0:0:0:0:1",
+        "::ffff:127.0.0.1",
+    ):
+        assert server._is_loopback_host(loopback), loopback
+
+    mcp = server._build_server(host="127.0.0.2", port=8080, log_level="ERROR")
+    app = mcp.streamable_http_app(host="127.0.0.2", stateless_http=True, json_response=True)
+    with TestClient(app, base_url="http://127.0.0.2:8080") as client:
+        denied = client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            headers={"Host": "evil.example:8080"},
+        )
+        assert denied.status_code == 421
+
+    sse = mcp.sse_app(host="LOCALHOST.")
+    with TestClient(sse, base_url="http://localhost", raise_server_exceptions=False) as client:
+        denied_sse = client.get("/sse", headers={"Host": "evil.example"})
+        assert denied_sse.status_code == 421

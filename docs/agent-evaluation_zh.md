@@ -124,4 +124,4 @@ uv run python scripts/compare_agent_traffic.py --variant without-skill="$EVAL/ru
 - 观测由规则推导：完成的调用输出中出现该值即视为观测到数值事实；每个判断类事实各有一条场景规则。先屏蔽输入路径，文件名不能当作证据。分歧需人工复核。
 - 隔离依赖 Agent 客户端的权限设置；若 Agent 被允许读取 `.collector/`，采集器无法阻止。
 
-本轮工程记录：采集器及其端到端测试已就绪，180 格完整模型实验尚未执行。
+本轮工程记录：采集器、端到端测试以及两轮已发布的 180 格 Haiku 完整矩阵结果（[Agent 评测结果](agent-evaluation-results_zh.md)）均已就绪。

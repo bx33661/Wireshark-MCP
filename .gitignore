@@ -39,5 +39,6 @@ GEMINI.md
 CODE_OF_CONDUCT.md
 
 # Auto-generated skill mirrors (canonical source lives in skills/)
+.agents/skills/
 .github/skills/
 .claude/skills/

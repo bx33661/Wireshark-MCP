@@ -2,6 +2,7 @@ import asyncio
 import logging
 import math
 import os
+import time
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -13,7 +14,6 @@ from .envelope import (
     error_response,
     normalize_tool_result,
     parse_tool_result,
-    success_response,
 )
 from .formatting import summarize_tabular
 
@@ -295,10 +295,33 @@ def _aggregate_rows(
 
 
 def _maybe_summarize(raw_result: str, max_rows: int = 50) -> str:
-    """Apply tabular summarization to successful string results."""
+    """Apply tabular summarization to successful string results while preserving metadata."""
     wrapped = parse_tool_result(raw_result)
     if wrapped["success"] and isinstance(wrapped.get("data"), str):
-        return success_response(summarize_tabular(wrapped["data"], max_rows))
+        raw_data = wrapped["data"]
+        summarized = summarize_tabular(raw_data, max_rows)
+        was_truncated = (wrapped.get("truncated") is True) or (summarized != raw_data)
+        coverage = wrapped.get("coverage")
+        if was_truncated and isinstance(coverage, dict) and coverage.get("status") == "complete":
+            coverage = {**coverage, "status": "partial"}
+        if not (
+            was_truncated
+            or wrapped.get("stderr") is not None
+            or wrapped.get("warnings") is not None
+            or coverage is not None
+            or wrapped.get("scope") is not None
+            or wrapped.get("pagination") is not None
+        ):
+            return envelope_response(summarized)
+        return envelope_response(
+            summarized,
+            scope=wrapped.get("scope"),
+            coverage=coverage,
+            pagination=wrapped.get("pagination"),
+            warnings=wrapped.get("warnings"),
+            truncated=True if was_truncated else wrapped.get("truncated"),
+            stderr=wrapped.get("stderr"),
+        )
     return normalize_tool_result(raw_result)
 
 
@@ -333,13 +356,21 @@ async def _aggregate_from_index(
     handle = await asyncio.to_thread(index_store.lookup, pcap_file)
     if handle is None:
         return None, None, None
+    if handle.meta.get("rejected_rows"):
+        return None, None, "index has rejected rows"
     missing = [field for field in extracted_fields if field not in handle.columns]
     if missing:
         return None, None, "fields not indexed: " + ", ".join(missing)
     try:
-        translated = translate_filter(display_filter, set(handle.columns), set(handle.meta.get("protocols", [])))
+        translated = translate_filter(
+            display_filter,
+            set(handle.columns),
+            set(handle.meta.get("protocols", [])),
+            ambiguous_fields=set(handle.meta.get("ambiguous_filter_fields", [])),
+        )
     except UnsupportedFilter as exc:
         return None, None, f"filter not translatable: {exc}"
+    deadline = time.monotonic() + timeout
     if pushdown_arguments is not None:
         try:
             pushed = await asyncio.to_thread(
@@ -353,15 +384,37 @@ async def _aggregate_from_index(
                 **pushdown_arguments,
             )
         except Exception as exc:  # pushdown is an optimisation; the streaming path decides
+            if "timed out" in str(exc).lower():
+                return (
+                    None,
+                    {
+                        "success": False,
+                        "rows": 0,
+                        "error": {"type": "TimeoutError", "message": str(exc)},
+                    },
+                    None,
+                )
             logger.warning("Index pushdown failed, streaming rows instead: %s", exc)
             pushed = None
         if pushed is not None:
             groups, matched, skipped, warnings = pushed
-            return (
-                _PushedDownResult(groups, skipped, warnings),
-                {"success": True, "rows": matched, "pushdown": True},
-                None,
-            )
+            stream_meta: dict[str, Any] = {"success": True, "rows": matched, "pushdown": True}
+            if handle.meta.get("capture_truncated"):
+                stream_meta["short_read"] = True
+                if handle.meta.get("export_stderr"):
+                    stream_meta["stderr"] = handle.meta.get("export_stderr")
+            return _PushedDownResult(groups, skipped, warnings), stream_meta, None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return (
+            None,
+            {
+                "success": False,
+                "rows": 0,
+                "error": {"type": "TimeoutError", "message": f"Index query timed out after {timeout} seconds"},
+            },
+            None,
+        )
     accumulator = make_accumulator()
     try:
         streamed = await asyncio.to_thread(
@@ -372,11 +425,15 @@ async def _aggregate_from_index(
             translated.params,
             accumulator.add,
             max_rows=INDEX_AGGREGATE_SCAN_LIMIT,
-            timeout=timeout,
+            timeout=remaining,
         )
     except Exception as exc:  # a broken index must never break the tshark path
         logger.warning("Capture index query failed, falling back to tshark: %s", exc)
         return None, None, "index query failed"
+    if streamed.get("success") and handle.meta.get("capture_truncated"):
+        streamed = {**streamed, "short_read": True}
+        if handle.meta.get("export_stderr") and "stderr" not in streamed:
+            streamed["stderr"] = handle.meta.get("export_stderr")
     return accumulator, streamed, None
 
 
@@ -526,6 +583,12 @@ def register_stats_tools(mcp: MCPServer, client: TSharkClient, index_store: "Cap
                 },
             )
         groups, skipped_invalid_time, agg_warnings = accumulator.finish()
+        short_read = bool(streamed.get("short_read"))
+        if short_read:
+            agg_warnings = [
+                *agg_warnings,
+                "Capture appears truncated mid-packet; aggregate reflects decoded packets only.",
+            ]
 
         def key_tuple(entry: dict[str, Any]) -> tuple[Any, ...]:
             return tuple(entry["key"].values())
@@ -593,13 +656,14 @@ def register_stats_tools(mcp: MCPServer, client: TSharkClient, index_store: "Cap
             result,
             warnings=agg_warnings if agg_warnings else None,
             coverage={
-                "status": "complete" if not agg_warnings else "partial",
+                "status": "complete" if not (agg_warnings or short_read) else "partial",
                 "scanned": matched_packets,
                 "limit": effective_limit,
                 "source": source,
                 **({"pushdown": bool(streamed.get("pushdown"))} if source == "index" else {}),
                 **({"index_unused": index_unused} if index_unused else {}),
             },
+            truncated=True if short_read else None,
             stderr=streamed.get("stderr"),
         )
 

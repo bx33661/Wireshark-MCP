@@ -34,6 +34,7 @@ _STATUS_KEYS = (
     "packets",
     "flows",
     "rejected_rows",
+    "capture_truncated",
     "fields_unavailable",
     "tshark",
     "built_at",
@@ -51,13 +52,21 @@ def _error(exc: CaptureIndexError) -> str:
     return error_response(exc.message, exc.error_type, exc.details)
 
 
-def _split_files(pcap_file: str, more_files: str) -> list[str]:
-    """The primary capture plus the comma-separated extras, each resolved path once."""
-    files: dict[Path, str] = {}
+def _split_raw_files(pcap_file: str, more_files: str) -> list[str]:
+    """Return raw stripped capture strings before path resolution."""
+    raw_names: list[str] = []
     for raw in [pcap_file, *more_files.split(",")]:
         name = raw.strip()
         if name:
-            files.setdefault(Path(name).resolve(), name)
+            raw_names.append(name)
+    return raw_names
+
+
+def _dedup_validated_files(names: list[str]) -> list[str]:
+    """Deduplicate already-validated capture paths by their resolved path."""
+    files: dict[Path, str] = {}
+    for name in names:
+        files.setdefault(Path(name).expanduser().resolve(), name)
     return list(files.values())
 
 
@@ -83,7 +92,7 @@ def _coverage(handles: list[IndexHandle], **extra: Any) -> dict[str, Any]:
             {"capture_id": h.label, "capture_sha256": h.meta.get("capture_sha256"), "indexed_packets": h.packets}
             for h in handles
         ]
-    if any(h.meta.get("rejected_rows") for h in handles):
+    if any(h.meta.get("rejected_rows") or h.meta.get("capture_truncated") for h in handles):
         coverage["status"] = "partial"
     return coverage
 
@@ -92,7 +101,8 @@ def _translate(display_filter: str, handles: list[IndexHandle]) -> TranslatedFil
     """Translate against what every capture in the set has indexed."""
     columns = set.intersection(*(set(h.columns) for h in handles))
     protocols = set().union(*(set(h.meta.get("protocols", [])) for h in handles))
-    return translate_filter(display_filter, columns, protocols)
+    ambiguous = set().union(*(set(h.meta.get("ambiguous_filter_fields", [])) for h in handles))
+    return translate_filter(display_filter, columns, protocols, ambiguous_fields=ambiguous)
 
 
 def register_index_tools(mcp: MCPServer, client: TSharkClient, store: CaptureIndexStore) -> None:
@@ -141,6 +151,9 @@ def register_index_tools(mcp: MCPServer, client: TSharkClient, store: CaptureInd
                 warnings.append(
                     f"{prefix}{meta['rejected_rows']} exported row(s) could not be parsed and are not indexed."
                 )
+            if meta.get("capture_truncated"):
+                partial = True
+                warnings.append(f"{prefix}Capture appears truncated mid-packet; index contains decoded packets only.")
             if meta.get("fields_unavailable"):
                 warnings.append(prefix + "This tshark lacks: " + ", ".join(meta["fields_unavailable"]))
             scanned += int(meta.get("packets", 0))
@@ -264,17 +277,20 @@ def register_index_tools(mcp: MCPServer, client: TSharkClient, store: CaptureInd
         """[Index] Build once; aggregate/extract_fields reuse it. more_files: extra captures (capture_id). query: SELECT on packets/pkt/flows/captures. timeline: first/last seen. diff: vs more_files/compare_filter. export: Parquet."""
         if not duckdb_available():
             return error_response(INSTALL_HINT, "DependencyMissing")
-        files = _split_files(pcap_file, more_files)
+        if not pcap_file or not pcap_file.strip():
+            return error_response("pcap_file is required.", "InvalidParameter")
+        raw_files = _split_raw_files(pcap_file, more_files)
+        for name in raw_files:
+            validation = client._validate_file(name)
+            if not validation["success"] and not (
+                action in {"drop", "status"} and validation["error"].get("type") == "FileNotFound"
+            ):
+                return error_response(validation["error"]["message"], validation["error"]["type"])
+        files = _dedup_validated_files(raw_files)
         if len(files) > MAX_COLLECTION_FILES:
             return error_response(f"At most {MAX_COLLECTION_FILES} captures per call.", "InvalidParameter")
         if action == "diff" and len(files) > 2:
             return error_response("diff compares pcap_file with at most one file in more_files.", "InvalidParameter")
-        for name in files:
-            validation = client._validate_file(name)
-            if not validation["success"] and not (
-                action == "drop" and validation["error"].get("type") == "FileNotFound"
-            ):
-                return error_response(validation["error"]["message"], validation["error"]["type"])
 
         if action == "build":
             return await build(files)

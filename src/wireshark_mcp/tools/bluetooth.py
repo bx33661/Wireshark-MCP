@@ -8,7 +8,7 @@ from typing import Any
 from ..tshark.client import TSharkClient
 from .envelope import ProtocolHandler, envelope_response, normalize_tool_result, parse_tool_result
 from .findings import Finding, FindingEvidence, finalize_findings
-from .formatting import OK, WARN
+from .formatting import OK, WARN, split_paginated_body
 
 logger = logging.getLogger("wireshark_mcp")
 
@@ -1048,8 +1048,9 @@ def make_ble_protocol_handlers(client: TSharkClient) -> dict[str, ProtocolHandle
         rows = 0
 
         if isinstance(data, str) and data.strip():
-            lines = data.strip().splitlines()
-            start_idx = 1 if "frame.number" in lines[0] else 0
+            body, _, _ = split_paginated_body(data)
+            lines = body.strip().splitlines()
+            start_idx = 1 if lines and "frame.number" in lines[0] else 0
             for line in lines[start_idx:]:
                 parts = _pad(line.split("\t"), 21)
                 interface = _strip(parts[20]) or "0"

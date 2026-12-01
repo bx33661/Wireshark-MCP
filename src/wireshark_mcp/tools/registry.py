@@ -56,12 +56,10 @@ PROTOCOL_TOOL_MAP: dict[str, list[Recommendation]] = {
     ],
     "tls": [
         Recommendation("wireshark_analyze_protocol", "tls_handshakes"),
-        Recommendation("wireshark_verify_ssl_decryption"),
         Recommendation("wireshark_extract_fingerprints"),
     ],
     "ssl": [
         Recommendation("wireshark_analyze_protocol", "tls_handshakes"),
-        Recommendation("wireshark_verify_ssl_decryption"),
     ],
     "arp": [
         Recommendation("wireshark_detect_arp_spoofing"),
@@ -80,14 +78,6 @@ PROTOCOL_TOOL_MAP: dict[str, list[Recommendation]] = {
     ],
     "telnet": [
         Recommendation("wireshark_extract_credentials"),
-    ],
-    "ip": [
-        Recommendation("wireshark_detect_port_scan"),
-        Recommendation("wireshark_detect_dos_attack"),
-        Recommendation("wireshark_geoip_enrich"),
-    ],
-    "tcp": [
-        Recommendation("wireshark_analyze_tcp_health"),
     ],
     "quic": [
         Recommendation("wireshark_analyze_protocol", "quic"),
@@ -246,13 +236,26 @@ class ToolRegistry:
         for value in sorted(bad):
             logger.warning("PROTOCOL_TOOL_MAP references unsupported protocol value: %s", value)
 
+    @staticmethod
+    def _is_tool_usable(tool_name: str) -> bool:
+        """Gate optional-dependency tools on actual runtime dependency availability."""
+        if tool_name == "wireshark_geoip_enrich":
+            from .geoip import is_geoip_available
+
+            return is_geoip_available()
+        if tool_name == "wireshark_yara_scan":
+            from .yara_scan import is_yara_available
+
+            return is_yara_available()
+        return True
+
     def recommended_tools_for_protocols(self, detected_protocols: set[str]) -> list[str]:
         """Return calls worth making for the detected protocols, as rendered strings."""
         recommended: set[str] = set()
         excluded: frozenset[str] = getattr(self._mcp, "excluded_tools", frozenset())
         for protocol in detected_protocols:
             for rec in PROTOCOL_TOOL_MAP.get(protocol.lower().strip(), []):
-                if rec.tool in self._catalog and rec.tool not in excluded:
+                if rec.tool in self._catalog and rec.tool not in excluded and self._is_tool_usable(rec.tool):
                     recommended.add(rec.render())
         return sorted(recommended)
 
@@ -271,6 +274,59 @@ class ToolRegistry:
         return len(self._catalog)
 
 
+class ProtocolNode(NamedTuple):
+    """One protocol entry parsed from ``tshark -z io,phs`` preserving tree depth."""
+
+    name: str
+    frames: int
+    bytes: int
+    depth: int
+    is_leaf: bool
+
+
+_CARRIER_PROTOCOLS = frozenset(
+    {
+        "frame",
+        "eth",
+        "sll",
+        "linux_sll",
+        "linux_sll2",
+        "null",
+        "loop",
+        "raw",
+        "vlan",
+        "isl",
+        "mpls",
+        "pppoes",
+        "ppp",
+        "ip",
+        "ipv6",
+        "tcp",
+        "udp",
+        "sctp",
+        "data",
+        "llc",
+        "pkt_comment",
+    }
+)
+
+
+def parse_protocol_hierarchy_tree(phs_output: str) -> list[ProtocolNode]:
+    """Parse ``tshark -z io,phs`` into hierarchy nodes with depth, counts, and leaf flags."""
+    raw: list[tuple[str, int, int, int]] = []
+    for line in phs_output.splitlines():
+        match = re.match(r"^(\s*)(\w[\w.-]*)\s+frames:(\d+)\s+bytes:(\d+)", line)
+        if match:
+            indent, name, frames_raw, bytes_raw = match.groups()
+            raw.append((name.lower(), int(frames_raw), int(bytes_raw), len(indent)))
+    nodes: list[ProtocolNode] = []
+    total = len(raw)
+    for idx, (name, frames, byte_count, depth) in enumerate(raw):
+        is_leaf = idx + 1 == total or raw[idx + 1][3] <= depth
+        nodes.append(ProtocolNode(name=name, frames=frames, bytes=byte_count, depth=depth, is_leaf=is_leaf))
+    return nodes
+
+
 def parse_protocol_hierarchy(phs_output: str) -> set[str]:
     """Parse tshark `-z io,phs` output into a set of protocol names.
 
@@ -281,12 +337,7 @@ def parse_protocol_hierarchy(phs_output: str) -> set[str]:
             tcp  frames:80 bytes:10000
               http  frames:30 bytes:5000
     """
-    protocols: set[str] = set()
-    for line in phs_output.splitlines():
-        match = re.match(r"^\s*(\w[\w.-]*)\s+frames:", line)
-        if match:
-            protocols.add(match.group(1).lower())
-    return protocols
+    return {node.name for node in parse_protocol_hierarchy_tree(phs_output)}
 
 
 def register_open_file_tool(mcp: MCPServer, client: TSharkClient, registry: ToolRegistry) -> None:
@@ -303,10 +354,12 @@ def register_open_file_tool(mcp: MCPServer, client: TSharkClient, registry: Tool
         file_info_raw = await client.get_file_info(pcap_file)
         file_info = parse_tool_result(normalize_tool_result(file_info_raw))
 
+        hierarchy_nodes: list[ProtocolNode] = []
         detected_protocols: set[str] = set()
         phs_data = phs_result.get("data", "")
         if isinstance(phs_data, str):
-            detected_protocols = parse_protocol_hierarchy(phs_data)
+            hierarchy_nodes = parse_protocol_hierarchy_tree(phs_data)
+            detected_protocols = {node.name for node in hierarchy_nodes}
 
         recommended_tools = registry.recommended_tools_for_protocols(detected_protocols)
 
@@ -321,12 +374,35 @@ def register_open_file_tool(mcp: MCPServer, client: TSharkClient, registry: Tool
             output_parts.append(f"\nProtocols ({len(detected_protocols)}):")
             output_parts.append(", ".join(sorted(detected_protocols)))
 
+        leaf_payloads: dict[str, int] = {}
+        for node in hierarchy_nodes:
+            if node.name not in _CARRIER_PROTOCOLS and (node.is_leaf or node.name not in PROTOCOL_TOOL_MAP):
+                leaf_payloads[node.name] = leaf_payloads.get(node.name, 0) + node.frames
+        if leaf_payloads:
+            top_leaves = sorted(leaf_payloads.items(), key=lambda item: item[1], reverse=True)[:8]
+            output_parts.append("Dominant Payload Protocols: " + ", ".join(f"{p} ({f} frames)" for p, f in top_leaves))
+
         if recommended_tools:
             output_parts.append(f"\nRecommended Tools ({len(recommended_tools)}):")
             for tool_name in recommended_tools:
                 output_parts.append(f"  {tool_name}: {registry.tool_doc(tool_name)}")
         else:
-            output_parts.append("\nNo protocol-specific recommendations. Core tools are available.")
+            output_parts.append("\nNo protocol-specific preset tools. Core query tools are available.")
+
+        uncovered = list(
+            dict.fromkeys(
+                node.name
+                for node in sorted(hierarchy_nodes, key=lambda item: item.frames, reverse=True)
+                if node.name not in _CARRIER_PROTOCOLS and node.name not in PROTOCOL_TOOL_MAP
+            )
+        )
+        if uncovered:
+            layers_arg = ",".join(uncovered[:4])
+            output_parts.append(
+                f"\nUncovered Payload Protocols ({', '.join(uncovered[:6])}): no preset in wireshark_analyze_protocol; "
+                f'inspect one sample frame with wireshark_get_packet_details(layers="{layers_arg}") to learn field names, '
+                "then query directly with wireshark_aggregate or wireshark_extract_fields."
+            )
 
         if detected_protocols & {"btle", "btle_rf", "btatt", "btsmp", "bthci_acl", "bthci_evt", "bthci_cmd"}:
             output_parts.append(
@@ -336,9 +412,28 @@ def register_open_file_tool(mcp: MCPServer, client: TSharkClient, registry: Tool
                 "Start with limit=20 and increase only when the evidence is insufficient."
             )
 
+        from .geoip import is_geoip_available
+
+        excluded: frozenset[str] = getattr(mcp, "excluded_tools", frozenset())
+        candidates = ["wireshark_detect_port_scan", "wireshark_detect_dos_attack"]
+        if "tcp" in detected_protocols:
+            candidates.append("wireshark_analyze_tcp_health")
+        if is_geoip_available() and ("ip" in detected_protocols or "ipv6" in detected_protocols):
+            candidates.append("wireshark_geoip_enrich")
+        optional_detectors = [name for name in candidates if name not in excluded]
+        detector_clause = (
+            f"Only invoke optional detectors ({', '.join(optional_detectors)}) when relevant to the question. "
+            if optional_detectors
+            else ""
+        )
+
         output_parts.append(
-            "\nStart with wireshark_quick_analysis or wireshark_get_packet_list. "
-            "Use wireshark_aggregate for capture-wide counts and distributions, then use recommended tools."
+            "\nNext Step: If the user asks about a specific protocol, host, or field, query directly with "
+            "wireshark_aggregate or wireshark_extract_fields without running generic scans. For unfamiliar traffic "
+            "overview, run wireshark_quick_analysis once (it already runs protocol hierarchy and expert info). "
+            f"{detector_clause}"
+            "Build wireshark_index only for large captures (~20 MB+ or ~50k+ frames), multi-capture diffs/timelines, "
+            "or when 4+ capture-wide aggregations are needed on the same file."
         )
 
         return success_response("\n".join(output_parts))

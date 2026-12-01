@@ -142,7 +142,7 @@ args = []
 配置文件位置：
 
 - macOS / Linux: `~/.config/opencode/opencode.json`（遵循 `$XDG_CONFIG_HOME`）
-- Windows: `%APPDATA%\opencode\opencode.json`
+- Windows: `%USERPROFILE%\.config\opencode\opencode.json`（遵循 `$XDG_CONFIG_HOME`）
 
 示例：
 
@@ -161,13 +161,11 @@ args = []
 
 ### Kimi Code
 
-安装器会把标准 `mcpServers` 配置写入 `~/.kimi-code/mcp.json`。如果设置了
-`$KIMI_CODE_HOME`，则写入该目录下的 `mcp.json`。
+运行 `wireshark-mcp config`，把生成的标准 `mcpServers` 配置手动写入 `~/.kimi-code/mcp.json`（如果设置了 `$KIMI_CODE_HOME`，则写入该目录下的 `mcp.json`）。
 
 ### Grok Build
 
-安装器会把 TOML 服务配置写入 `~/.grok/config.toml`。如果设置了 `$GROK_HOME`，
-则写入该目录下的 `config.toml`：
+运行 `wireshark-mcp config --format codex-toml`，把生成的 TOML 服务配置手动写入 `~/.grok/config.toml`（如果设置了 `$GROK_HOME`，则写入该目录下的 `config.toml`）：
 
 ```toml
 [mcp_servers.wireshark-mcp]
@@ -177,33 +175,31 @@ args = ["-u", "-m", "wireshark_mcp.server"]
 
 ### Qwen Code
 
-安装器会把标准 `mcpServers` 配置写入 `~/.qwen/settings.json`。
+运行 `wireshark-mcp config`，把生成的标准 `mcpServers` 配置手动写入 `~/.qwen/settings.json`。
 
 ### Auggie
 
-安装器会把标准 `mcpServers` 配置写入 `~/.augment/settings.json`。
+运行 `wireshark-mcp config`，把生成的标准 `mcpServers` 配置手动写入 `~/.augment/settings.json`。
 
 ### Factory Droid
 
-安装器会把标准 `mcpServers` 配置写入 `~/.factory/mcp.json`。
+运行 `wireshark-mcp config`，把生成的标准 `mcpServers` 配置手动写入 `~/.factory/mcp.json`。
 
 ### Amp
 
-安装器会把服务写入 `~/.config/amp/settings.json` 的 `amp.mcpServers` 字段。
+运行 `wireshark-mcp config`，把生成的服务配置手动写入 Amp 设置文件（例如 POSIX 上的 `~/.config/amp/settings.json`）的 `amp.mcpServers` 字段。
 
 ### Pi Agent
 
-Pi 通过扩展接入 MCP，而不是使用内置的 MCP 配置注册表。在 `wireshark-mcp install`
-中选择 **Pi Agent (manual extension)**，安装适合 Pi 的 MCP 扩展，然后把安装器生成的
-stdio 服务参数填入该扩展文档指定的配置位置。
+Pi 通过扩展接入 MCP，而不是使用内置的 MCP 配置注册表。先安装适合 Pi 的 MCP 扩展，然后运行 `wireshark-mcp config`，把生成的 stdio 服务参数填入该扩展文档指定的配置位置。
 
 ## 其他客户端
 
-在 `wireshark-mcp install` 列表末尾选择 **Other / Manual setup**，安装器会同时输出
-JSON、TOML 配置和本地 stdio 服务的接入步骤。也可以直接生成 JSON：
+运行 `wireshark-mcp clients` 可以查看当前操作系统上 `wireshark-mcp install` 自动支持的客户端列表。对于列表之外的客户端，可以直接生成 JSON 或 TOML 配置：
 
 ```sh
 wireshark-mcp config
+wireshark-mcp config --format codex-toml
 ```
 
 然后把输出结果粘贴到对应客户端的 MCP 配置文件中。

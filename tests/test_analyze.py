@@ -20,6 +20,7 @@ from conftest import MockTSharkClient, call_tool_text
 from mcp.server import MCPServer
 
 from wireshark_mcp.tools.analyze import make_analyze_tools, supported_protocols
+from wireshark_mcp.tools.envelope import success_response
 from wireshark_mcp.tools.registry import ToolRegistry
 
 
@@ -140,3 +141,51 @@ class TestLimit:
         tool = mcp._tool_manager.get_tool("wireshark_analyze_protocol")
         assert tool is not None
         assert tool.parameters["properties"]["limit"]["default"] == 100
+
+
+@pytest.mark.parametrize(
+    ("protocol", "expected"),
+    [
+        ("coap", "No CoAP traffic"),
+        ("modbus", "No Modbus TCP traffic"),
+        ("mqtt", "No MQTT traffic"),
+        ("websocket", "No WebSocket traffic"),
+        ("grpc", "No gRPC traffic"),
+        ("ble", "No Bluetooth LE traffic"),
+        ("tls_handshakes", "No TLS handshake traffic"),
+        ("smtp", "No SMTP traffic"),
+        ("dhcp", "No DHCP traffic"),
+        ("quic", "No QUIC traffic"),
+        ("s7comm", "No S7comm traffic"),
+        ("dnp3", "No DNP3 traffic"),
+        ("zigbee", "No Zigbee traffic"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_header_only_tsv_reports_no_traffic_instead_of_header_dump(
+    monkeypatch: pytest.MonkeyPatch, protocol: str, expected: str
+) -> None:
+    from unittest.mock import AsyncMock
+
+    mock = AsyncMock()
+    mock.extract_fields.side_effect = lambda _pcap, fields, **_kw: success_response("\t".join(fields) + "\n")
+    result = await _analyze(mock, protocol)
+    assert result["success"] is True
+    assert expected in result["data"]
+
+
+@pytest.mark.asyncio
+async def test_websocket_counts_quoted_opcodes_without_footer_inflation() -> None:
+    from unittest.mock import AsyncMock
+
+    mock = AsyncMock()
+    mock.extract_fields.return_value = success_response(
+        "ip.src\tip.dst\ttcp.dstport\twebsocket.opcode\twebsocket.payload_length\twebsocket.mask\n"
+        '"10.0.0.1"\t"10.0.0.2"\t"80"\t"1"\t"5"\t"1"\n'
+        '"10.0.0.1"\t"10.0.0.2"\t"80"\t"0x2"\t"8"\t"1"\n'
+        '"10.0.0.2"\t"10.0.0.1"\t"80"\t"0x8"\t"2"\t"0"\n\n'
+        "[Showing 4/20 lines. Next: offset=4]"
+    )
+    result = await _analyze(mock, "websocket")
+    assert "Total WebSocket frames: 3" in result["data"]
+    assert "Text: 1, Binary: 1, Close: 1" in result["data"]

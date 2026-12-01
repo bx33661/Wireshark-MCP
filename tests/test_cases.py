@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -147,6 +148,46 @@ def test_case_store_skips_a_read_only_first_root(tmp_path: Path, monkeypatch: py
     assert store.root.resolve() == results.resolve() / ".wireshark-mcp-cases"
 
 
+@pytest.mark.asyncio
+async def test_case_store_fails_over_on_write_permission_without_probing_on_read(
+    tmp_path: Path, capture: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captures, results = tmp_path / "captures", tmp_path / "results"
+    captures.mkdir()
+    results.mkdir()
+    monkeypatch.delenv("WIRESHARK_MCP_CASE_DIR", raising=False)
+    # Simulate Windows NTFS ACL: os.access(..., W_OK) returns True on `captures`,
+    # yet creating files there fails with PermissionError.
+    monkeypatch.setattr(os, "access", lambda _path, _mode: True)
+
+    original_mkstemp = tempfile.mkstemp
+    mkstemp_dirs: list[Path] = []
+
+    def guarded_mkstemp(*args: Any, **kwargs: Any):
+        target_dir = Path(kwargs["dir"])
+        mkstemp_dirs.append(target_dir)
+        if target_dir.resolve().is_relative_to(captures.resolve()):
+            raise PermissionError(13, "ACL denies write")
+        return original_mkstemp(*args, **kwargs)
+
+    monkeypatch.setattr("wireshark_mcp.cases.tempfile.mkstemp", guarded_mkstemp)
+    mcp = _server([str(captures), str(results)])
+
+    listed = json.loads(await call_tool_text(mcp, "wireshark_case", {"action": "list"}))
+    assert listed["success"] is True
+    assert listed["data"]["cases"] == []
+    assert mkstemp_dirs == []
+
+    created = json.loads(await call_tool_text(mcp, "wireshark_case", {"action": "create", "text": "ACL failover"}))
+    assert created["success"] is True
+    case_id = created["data"]["case_id"]
+    assert (results / ".wireshark-mcp-cases" / f"{case_id}.json").is_file()
+    assert not (captures / ".wireshark-mcp-cases" / f"{case_id}.json").exists()
+
+    listed_after = json.loads(await call_tool_text(mcp, "wireshark_case", {"action": "list"}))
+    assert [item["case_id"] for item in listed_after["data"]["cases"]] == [case_id]
+
+
 @pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not installed")
 @pytest.mark.asyncio
 async def test_case_tool_records_a_real_detector_result(
@@ -177,3 +218,49 @@ async def test_case_tool_records_a_real_detector_result(
     assert "authorised scanner" in report["data"]["markdown"]
     listed = await call(action="list")
     assert listed["data"]["cases"][0]["case_id"] == case_id
+
+
+@pytest.mark.asyncio
+async def test_case_record_target_tool_partial_truncated_and_corrupt_json(
+    tmp_path: Path, capture: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("WIRESHARK_MCP_CASE_DIR", raising=False)
+    mcp = _server([str(tmp_path)])
+    created = json.loads(
+        await call_tool_text(mcp, "wireshark_case", {"action": "create", "text": "Edge", "target": str(capture)})
+    )
+    case_id = created["data"]["case_id"]
+
+    # Recording a 0-finding truncated result preserves target tool name and counts toward partial_queries
+    zero_finding_result = json.dumps(
+        {
+            "success": True,
+            "data": {"findings": [], "summary": "ok"},
+            "scope": {"pcap_file": str(capture)},
+            "truncated": True,
+        }
+    )
+    rec = json.loads(
+        await call_tool_text(
+            mcp,
+            "wireshark_case",
+            {
+                "action": "record",
+                "case_id": case_id,
+                "target": "wireshark_detect_port_scan",
+                "text": zero_finding_result,
+            },
+        )
+    )
+    assert rec["success"] is True
+
+    store = CaseStore(tmp_path / ".wireshark-mcp-cases")
+    loaded = store.load(case_id)
+    assert loaded["queries"][0]["tool"] == "wireshark_detect_port_scan"
+    assert summarize_case(loaded)["partial_queries"] == 1
+
+    # Corrupt case JSON surfaces CaseError -> InvalidParameter instead of unhandled JSONDecodeError
+    (tmp_path / ".wireshark-mcp-cases" / f"{case_id}.json").write_text("{corrupt", encoding="utf-8")
+    shown = json.loads(await call_tool_text(mcp, "wireshark_case", {"action": "show", "case_id": case_id}))
+    assert shown["success"] is False
+    assert shown["error"]["type"] == "InvalidParameter"

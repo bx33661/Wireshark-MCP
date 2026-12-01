@@ -388,8 +388,180 @@ def _allowed_input(meta: dict[str, Any], value: str) -> bool:
         return False
 
 
+_NATIVE_BLOCKED_SHORT = set("wifabIAUWHXGDhvL")
+_NATIVE_SHORT_TAKES_ARG = set("rYRdTetEojuNzKcCMFBs")
+_NATIVE_LONG_BLOCKED = (
+    "--write-file",
+    "--interface",
+    "--autostop",
+    "--ring-buffer",
+    "--capture-comment",
+    "--export-objects",
+    "--export-tls-session-keys",
+    "--log-file",
+    "--monitor-mode",
+    "--list-interfaces",
+    "--list-data-link-types",
+    "--list-time-stamp-types",
+    "--help",
+    "--version",
+)
+_NATIVE_LONG_TAKES_ARG = {
+    "--read-filter",
+    "--display-filter",
+    "--decode-as",
+    "--fields",
+    "--format",
+    "--export-type",
+    "--option",
+    "--statistic",
+    "--temp-dir",
+    "--timestamp-format",
+    "--hexdump",
+    "--color",
+    "--enable-protocol",
+    "--disable-protocol",
+    "--disable-heuristic",
+    "--enable-heuristic",
+    "--only-protocols",
+    "--capture-packet-count",
+}
+_NATIVE_BLOCKED_PREF_MODULES = frozenset({"uat", "gui", "capture", "console", "extcap", "nameres", "statistics"})
+_NATIVE_BLOCKED_PREF_SUFFIXES = (
+    ".file",
+    "_file",
+    "logfile",
+    "filename",
+    ".dir",
+    "_dir",
+    ".dirs",
+    "_dirs",
+    ".path",
+    "_path",
+    ".paths",
+    "_paths",
+    "networkpath",
+    "configpath",
+    ".folder",
+    "_folder",
+    "dirname",
+    "pathname",
+    ".binary",
+    "_binary",
+    ".config",
+    "_config",
+    ".profile",
+    "_profile",
+    ".script",
+    "_script",
+    "command",
+    "_cmd",
+    ".cmd",
+    "database",
+    "_db",
+    ".db",
+    "plugin",
+    "keylog",
+    "exec",
+    "executable",
+)
+_NATIVE_PREF_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$")
+
+
+def _validate_native_pref(pref: str) -> None:
+    if not pref or any(ch in pref for ch in ("\x00", "\r", "\n")):
+        raise SystemExit("invalid -o preference")
+    key, sep, _val = pref.partition(":")
+    key_lower = key.lower()
+    if (
+        not sep
+        or not key
+        or key != key.strip()
+        or key_lower == "uat"
+        or key_lower.startswith("uat.")
+        or not _NATIVE_PREF_KEY_RE.fullmatch(key)
+        or key_lower.split(".", 1)[0] in _NATIVE_BLOCKED_PREF_MODULES
+        or key_lower.endswith(_NATIVE_BLOCKED_PREF_SUFFIXES)
+    ):
+        raise SystemExit(f"disallowed -o preference in evaluation: {key}")
+
+
+def _validate_native_command(meta: dict[str, Any], rest: list[str]) -> None:
+    binary = rest[0]
+    args = rest[1:]
+    if binary == "capinfos":
+        inputs = [arg for arg in args if not arg.startswith("-")]
+        if not inputs or any(not _allowed_input(meta, item) for item in inputs):
+            raise SystemExit("capinfos must inspect only this cell's inputs")
+        return
+
+    # Strict option-aware scan for tshark.
+    read_inputs: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            raise SystemExit("positional capture filters are not allowed in evaluation")
+        if arg.startswith("--") and len(arg) > 2:
+            opt, has_eq, val = arg.partition("=")
+            if opt != "--read-filter" and any(long_opt.startswith(opt) for long_opt in _NATIVE_LONG_BLOCKED):
+                raise SystemExit("writes, extensions, and live capture are not part of this evaluation")
+            if "--read-file".startswith(opt) and opt != "--read-filter":
+                target = val if has_eq else (args[i + 1] if i + 1 < len(args) else "")
+                if not target or not _allowed_input(meta, target):
+                    raise SystemExit("--read-file must name one of this cell's inputs")
+                read_inputs.append(target)
+                if not has_eq and i + 1 < len(args):
+                    i += 1
+            elif "--option".startswith(opt):
+                pref = val if has_eq else (args[i + 1] if i + 1 < len(args) else "")
+                _validate_native_pref(pref)
+                if not has_eq and i + 1 < len(args):
+                    i += 1
+            elif (
+                not has_eq
+                and any(long_opt.startswith(opt) for long_opt in _NATIVE_LONG_TAKES_ARG)
+                and i + 1 < len(args)
+            ):
+                i += 1
+            i += 1
+            continue
+
+        if arg.startswith("-") and len(arg) > 1:
+            body = arg[1:]
+            for pos, ch in enumerate(body):
+                if ch in _NATIVE_BLOCKED_SHORT:
+                    raise SystemExit("writes, extensions, and live capture are not part of this evaluation")
+                if ch == "r":
+                    target = body[pos + 1 :] if pos + 1 < len(body) else (args[i + 1] if i + 1 < len(args) else "")
+                    if not target or not _allowed_input(meta, target):
+                        raise SystemExit("-r must name one of this cell's inputs")
+                    read_inputs.append(target)
+                    if pos + 1 == len(body) and i + 1 < len(args):
+                        i += 1
+                    break
+                if ch == "o":
+                    pref = body[pos + 1 :] if pos + 1 < len(body) else (args[i + 1] if i + 1 < len(args) else "")
+                    _validate_native_pref(pref)
+                    if pos + 1 == len(body) and i + 1 < len(args):
+                        i += 1
+                    break
+                if ch in _NATIVE_SHORT_TAKES_ARG:
+                    if pos + 1 == len(body) and i + 1 < len(args):
+                        i += 1
+                    break
+            i += 1
+            continue
+
+        raise SystemExit(f"unexpected positional argument in tshark command: {arg}")
+
+    if not read_inputs:
+        raise SystemExit("-r must name one of this cell's inputs")
+
+
 async def _run_mcp(tool: str, arguments: dict[str, Any], meta: dict[str, Any], scratch: Path) -> tuple[str, str]:
     readable = sorted({str(Path(name).parent) for name in meta["files"]})
+    prev_allowed = os.environ.get("WIRESHARK_MCP_ALLOWED_DIRS")
     os.environ["WIRESHARK_MCP_ALLOWED_DIRS"] = ",".join([str(scratch), *readable])
     from mcp.types import TextContent
 
@@ -397,41 +569,56 @@ async def _run_mcp(tool: str, arguments: dict[str, Any], meta: dict[str, Any], s
     from wireshark_mcp.tshark.client import TSharkClient
 
     patterns = FAIL_FILTERS.get(meta["input_id"].removeprefix("synthetic://"), [])
-    if patterns:
-        original = TSharkClient._run_command
-
-        async def failing(self: Any, cmd: list[str], *args: Any, **kwargs: Any) -> str:
-            display = cmd[cmd.index("-Y") + 1] if "-Y" in cmd else ""
-            if any(pattern.search(display) for pattern in patterns):
-                return json.dumps({"success": False, "error": {"type": "ExecutionError", "message": INJECTED_FAILURE}})
-            return str(await original(self, cmd, *args, **kwargs))
-
-        TSharkClient._run_command = failing  # type: ignore[method-assign]
-        original_stream = TSharkClient.stream_fields if hasattr(TSharkClient, "stream_fields") else None
-        if original_stream is not None:
-
-            async def failing_stream(
-                self: Any, pcap: str, fields: Any, on_row: Any, display_filter: str = "", **kw: Any
-            ) -> Any:
-                if any(pattern.search(display_filter or "") for pattern in patterns):
-                    return {"success": False, "error": {"type": "ExecutionError", "message": INJECTED_FAILURE}}
-                return await original_stream(self, pcap, fields, on_row, display_filter, **kw)
-
-            TSharkClient.stream_fields = failing_stream  # type: ignore[method-assign]
-    server = _build_server(host="127.0.0.1", port=8080, log_level="ERROR")
+    original = TSharkClient._run_command
+    original_stream = getattr(TSharkClient, "stream_fields", None)
+    patched = False
     try:
-        result = await server.call_tool(tool, arguments)
-    except Exception as exc:  # unknown tool or invalid arguments are agent errors, not collector crashes
-        return json.dumps({"success": False, "error": {"type": type(exc).__name__, "message": str(exc)}}), "error"
-    content = getattr(result, "content", result)
-    text = "".join(block.text for block in content if isinstance(block, TextContent))
-    try:
-        payload = json.loads(text)
-    except json.JSONDecodeError:
-        payload = None
-    if isinstance(payload, dict) and payload.get("success") is False:
-        return text, "error"
-    return text, "completed"
+        if patterns:
+
+            async def failing(self: Any, cmd: list[str], *args: Any, **kwargs: Any) -> str:
+                display = cmd[cmd.index("-Y") + 1] if "-Y" in cmd else ""
+                if any(pattern.search(display) for pattern in patterns):
+                    return json.dumps(
+                        {"success": False, "error": {"type": "ExecutionError", "message": INJECTED_FAILURE}}
+                    )
+                return str(await original(self, cmd, *args, **kwargs))
+
+            TSharkClient._run_command = failing  # type: ignore[method-assign]
+            if original_stream is not None:
+
+                async def failing_stream(
+                    self: Any, pcap: str, fields: Any, on_row: Any, display_filter: str = "", **kw: Any
+                ) -> Any:
+                    if any(pattern.search(display_filter or "") for pattern in patterns):
+                        return {"success": False, "error": {"type": "ExecutionError", "message": INJECTED_FAILURE}}
+                    return await original_stream(self, pcap, fields, on_row, display_filter, **kw)
+
+                TSharkClient.stream_fields = failing_stream  # type: ignore[method-assign]
+            patched = True
+
+        server = _build_server(host="127.0.0.1", port=8080, log_level="ERROR")
+        try:
+            result = await server.call_tool(tool, arguments)
+        except Exception as exc:  # unknown tool or invalid arguments are agent errors, not collector crashes
+            return json.dumps({"success": False, "error": {"type": type(exc).__name__, "message": str(exc)}}), "error"
+        content = getattr(result, "content", result)
+        text = "".join(block.text for block in content if isinstance(block, TextContent))
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict) and payload.get("success") is False:
+            return text, "error"
+        return text, "completed"
+    finally:
+        if patched:
+            TSharkClient._run_command = original  # type: ignore[method-assign]
+            if original_stream is not None:
+                TSharkClient.stream_fields = original_stream  # type: ignore[method-assign]
+        if prev_allowed is None:
+            os.environ.pop("WIRESHARK_MCP_ALLOWED_DIRS", None)
+        else:
+            os.environ["WIRESHARK_MCP_ALLOWED_DIRS"] = prev_allowed
 
 
 def _mcp_coverage(text: str, status: str) -> str:
@@ -655,11 +842,7 @@ def call(cell: Path, kind: str, rest: list[str]) -> int:
             raise SystemExit("this cell's backend is MCP; use `mcp`")
         if not rest or rest[0] not in NATIVE_COMMANDS:
             raise SystemExit(f"only {', '.join(NATIVE_COMMANDS)} may run in a cell")
-        for index, arg in enumerate(rest):
-            if arg in ("-w", "-W", "-i", "--export-objects") or arg.startswith("-w"):
-                raise SystemExit("writes and live capture are not part of this evaluation")
-            if index and rest[index - 1] == "-r" and not _allowed_input(meta, arg):
-                raise SystemExit("-r must name one of this cell's inputs")
+        _validate_native_command(meta, rest)
         query = shlex.join(rest)
         try:
             completed = subprocess.run(rest, capture_output=True, text=True, timeout=DEFAULT_TIMEOUT, check=False)
@@ -699,9 +882,17 @@ def call(cell: Path, kind: str, rest: list[str]) -> int:
             raise SystemExit(f"arguments must be a JSON object: {exc}") from exc
         if not isinstance(arguments, dict):
             raise SystemExit("arguments must be a JSON object")
-        for key in ("pcap_file", "input_file", "pcap_files", "input_files"):
-            for value in str(arguments.get(key, "")).split(","):
-                if value.strip() and not _allowed_input(meta, value.strip()):
+        path_keys = ["pcap_file", "input_file", "pcap_files", "input_files", "more_files", "keylog_file"]
+        if tool != "wireshark_case" or arguments.get("action") == "create":
+            path_keys.append("target")
+        for key in path_keys:
+            raw_val = arguments.get(key)
+            if raw_val is None:
+                continue
+            items = raw_val if isinstance(raw_val, list) else str(raw_val).split(",")
+            for value in items:
+                item = str(value).strip()
+                if item and not _allowed_input(meta, item):
                     raise SystemExit(f"{key} must name this cell's inputs")
         query = f"{tool} {rest[1]}"
         try:

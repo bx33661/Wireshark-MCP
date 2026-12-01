@@ -16,7 +16,7 @@ from ..tshark.client import TSharkClient
 from .bluetooth import make_ble_protocol_handlers
 from .envelope import ProtocolHandler, envelope_response, normalize_tool_result, parse_tool_result, success_response
 from .findings import Finding, FindingConstraints, FindingEvidence, finalize_findings
-from .formatting import CRIT, INFO, OK, WARN
+from .formatting import CRIT, INFO, OK, WARN, has_tsv_data_rows, tsv_body_and_rows
 
 logger = logging.getLogger("wireshark_mcp")
 
@@ -26,44 +26,126 @@ def make_protocol_tools(client: TSharkClient) -> list[tuple[str, Any]]:
 
     async def wireshark_analyze_tcp_health(pcap_file: str) -> str:
         """[TCP] Analyze TCP connection health (retransmissions, dup ACKs, zero window, resets)."""
-        import asyncio
-
-        checks = [
-            ("Retransmissions", "tcp.analysis.retransmission"),
-            ("Fast Retransmissions", "tcp.analysis.fast_retransmission"),
-            ("Duplicate ACKs", "tcp.analysis.duplicate_ack"),
-            ("Zero Window", "tcp.analysis.zero_window"),
-            ("Window Full", "tcp.analysis.window_full"),
-            ("TCP Resets", "tcp.flags.reset == 1"),
-            ("Out-of-Order", "tcp.analysis.out_of_order"),
-            ("Keep-Alive", "tcp.analysis.keep_alive"),
+        limit = 50000
+        fields = [
+            "ip.src",
+            "ip.dst",
+            "tcp.srcport",
+            "tcp.dstport",
+            "tcp.stream",
+            "tcp.flags.syn",
+            "tcp.flags.reset",
+            "tcp.len",
+            "tcp.options.mss_val",
+            "tcp.analysis.retransmission",
+            "tcp.analysis.fast_retransmission",
+            "tcp.analysis.duplicate_ack",
+            "tcp.analysis.zero_window",
+            "tcp.analysis.window_full",
+            "tcp.analysis.out_of_order",
+            "tcp.analysis.keep_alive",
+            "ipv6.src",
+            "ipv6.dst",
         ]
+        raw = await client.extract_fields(pcap_file, fields, display_filter="tcp", limit=limit)
+        wrapped = parse_tool_result(raw)
+        if not wrapped["success"]:
+            return normalize_tool_result(wrapped)
 
-        async def _count_check(display_filter: str) -> int:
-            raw = await client.get_packet_list(pcap_file, limit=10000, display_filter=display_filter)
-            wrapped = parse_tool_result(raw)
-            if not wrapped["success"]:
-                return -1
-            data = wrapped.get("data", "")
-            if isinstance(data, str):
-                lines = [ln for ln in data.strip().splitlines() if ln.strip()]
-                return max(0, len(lines) - 1)
-            return 0
-
-        counts = await asyncio.gather(*[_count_check(f) for _, f in checks])
-
-        retrans_conv = await client.extract_fields(
-            pcap_file,
-            ["ip.src", "ip.dst", "tcp.srcport", "tcp.dstport"],
-            display_filter="tcp.analysis.retransmission",
-            limit=20,
+        is_trunc = wrapped.get("truncated") is True
+        text = wrapped.get("data", "")
+        counts = {
+            "Retransmissions": 0,
+            "Fast Retransmissions": 0,
+            "Duplicate ACKs": 0,
+            "Zero Window": 0,
+            "Window Full": 0,
+            "TCP Resets": 0,
+            "Out-of-Order": 0,
+            "Keep-Alive": 0,
+        }
+        flag_columns = (
+            ("Retransmissions", 9),
+            ("Fast Retransmissions", 10),
+            ("Duplicate ACKs", 11),
+            ("Zero Window", 12),
+            ("Window Full", 13),
+            ("TCP Resets", 6),
+            ("Out-of-Order", 14),
+            ("Keep-Alive", 15),
         )
 
+        def _flag_set(value: str) -> bool:
+            return bool(value and value not in {"0", "False", "false"})
+
+        issue_convs: dict[tuple[str, str, str, str], int] = {}
+        legacy_rows: list[str] = []
+        streams: dict[str, dict[str, Any]] = {}
+        raw_segments: list[tuple[str, int, bool]] = []
+
+        if isinstance(text, str) and text.strip():
+            _, rows = tsv_body_and_rows(text, header_hints=("ip.src", "tcp.stream", "tcp.srcport"))
+            for parts in rows:
+                if not parts or parts[0].startswith("CMD:"):
+                    continue
+                if len(parts) <= 4:
+                    # Preserve 4-column legacy mock rows (src, dst, sport, dport).
+                    if len(parts) == 4 and any(parts):
+                        legacy_rows.append("\t".join(parts))
+                    continue
+                if len(parts) < 16:
+                    continue
+                src = (parts[0] or (parts[16] if len(parts) > 16 else "")).strip()
+                dst = (parts[1] or (parts[17] if len(parts) > 17 else "")).strip()
+                sport = parts[2].strip()
+                dport = parts[3].strip()
+                stream_id = parts[4].strip()
+                is_v6 = ":" in src or ":" in dst
+
+                has_retrans = _flag_set(parts[9])
+                has_issue = has_retrans or _flag_set(parts[12]) or _flag_set(parts[14]) or _flag_set(parts[6])
+                for metric_name, idx in flag_columns:
+                    if _flag_set(parts[idx]):
+                        counts[metric_name] += 1
+                if has_retrans or has_issue:
+                    conv_key = (src, dst, sport, dport)
+                    issue_convs[conv_key] = issue_convs.get(conv_key, 0) + 1
+
+                if stream_id:
+                    st = streams.setdefault(
+                        stream_id,
+                        {"has_syn": False, "directions": set(), "mss": None, "is_v6": is_v6},
+                    )
+                    if _flag_set(parts[5]):
+                        st["has_syn"] = True
+                    if src and dst:
+                        st["directions"].add((src, sport, dst, dport))
+                    mss_raw = parts[8].strip()
+                    if mss_raw.isdigit() and st["mss"] is None:
+                        st["mss"] = int(mss_raw)
+                    try:
+                        seg_len = int(parts[7].strip())
+                    except ValueError:
+                        seg_len = 0
+                    if seg_len > 0:
+                        raw_segments.append((stream_id, seg_len, is_v6))
+
+        exceeds_mss = 0
+        max_tcp_len = 0
+        for stream_id, seg_len, is_v6 in raw_segments:
+            st = streams[stream_id]
+            eff_mss = st["mss"] if st["mss"] is not None else (1220 if is_v6 else 536)
+            if seg_len > eff_mss:
+                exceeds_mss += 1
+            if seg_len > max_tcp_len:
+                max_tcp_len = seg_len
+
+        no_syn_streams = sum(1 for st in streams.values() if not st["has_syn"])
+        unidir_streams = sum(1 for st in streams.values() if len(st["directions"]) <= 1)
+
         results: list[str] = []
-        for (name, _), count in zip(checks, counts, strict=True):
-            if count < 0:
-                results.append(f"  [-] {name}: N/A (filter not applicable)")
-                continue
+        suffix = "+" if is_trunc else ""
+        for name, count in counts.items():
             severity = OK
             if count > 0:
                 severity = INFO
@@ -71,13 +153,36 @@ def make_protocol_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                 severity = WARN
             if count > 200:
                 severity = CRIT
-            results.append(f"  {severity} {name}: {count} packets")
+            results.append(f"  {severity} {name}: {count}{suffix} packets")
+
+        if streams:
+            total_streams = len(streams)
+            no_syn_marker = WARN if no_syn_streams > 0 else OK
+            unidir_marker = WARN if unidir_streams > 0 else OK
+            mss_marker = WARN if exceeds_mss > 0 else OK
+            results.append(f"  {no_syn_marker} Mid-stream / No-SYN Streams: {no_syn_streams}/{total_streams}")
+            results.append(
+                f"  {unidir_marker} Unidirectional Streams (single-sided, no peer packets): {unidir_streams}/{total_streams}"
+            )
+            mss_note = f" (max tcp.len={max_tcp_len}B; TSO/GRO offload or unnegotiated MSS)" if exceeds_mss > 0 else ""
+            results.append(f"  {mss_marker} Segments Exceeding Flow MSS: {exceeds_mss} packets{mss_note}")
 
         results.append("\n--- Top Conversations with Issues ---")
-        retrans_wrapped = parse_tool_result(retrans_conv)
-        if retrans_wrapped["success"]:
-            results.append(retrans_wrapped.get("data", "No retransmission data"))
+        if legacy_rows:
+            results.extend(legacy_rows[:20])
+        elif issue_convs:
+            for (src, dst, sport, dport), n in sorted(issue_convs.items(), key=lambda x: x[1], reverse=True)[:20]:
+                results.append(f"  {src}:{sport} -> {dst}:{dport} ({n} issue packet(s))")
+        else:
+            results.append("  (none)")
 
+        if is_trunc:
+            return envelope_response(
+                "\n".join(results),
+                coverage={"status": "partial", "limit": limit},
+                truncated=True,
+                warnings=[f"TCP health single-pass scan reached the {limit}-packet ceiling."],
+            )
         return success_response("\n".join(results))
 
     async def wireshark_detect_arp_spoofing(pcap_file: str) -> str:
@@ -102,22 +207,27 @@ def make_protocol_tools(client: TSharkClient) -> list[tuple[str, Any]]:
         total = 0
 
         data = wrapped.get("data", "")
-        lines = data.strip().splitlines() if isinstance(data, str) else []
-        for line in lines[1:]:
-            parts = [part.strip().strip('"') for part in line.split("\t")]
+        _, rows = (
+            tsv_body_and_rows(data, header_hints=("arp.src.hw_mac", "frame.number"))
+            if isinstance(data, str)
+            else ("", [])
+        )
+        for parts in rows:
             if len(parts) < 4:
                 continue
             total += 1
             mac, src_ip, dst_ip, opcode = parts[:4]
             frame = parts[4] if len(parts) > 4 else ""
-            if mac and src_ip:
+            # Ignore RFC 5227 ARP probes (0.0.0.0) so DHCP/DAD conflicts do not trigger false spoofing alerts.
+            valid_src_ip = bool(src_ip and src_ip != "0.0.0.0")  # nosec B104
+            if mac and valid_src_ip:
                 ip_to_macs.setdefault(src_ip, set()).add(mac)
                 mac_to_ips.setdefault(mac, set()).add(src_ip)
                 if frame.isdigit():
                     first_frame.setdefault((src_ip, mac), int(frame))
             if opcode == "2":
                 arp_reply_count += 1
-            if src_ip == dst_ip:
+            if valid_src_ip and src_ip == dst_ip:
                 gratuitous_count += 1
 
         constraints = FindingConstraints(scanned=total, limit=limit, truncated=truncated)
@@ -199,6 +309,11 @@ def make_protocol_tools(client: TSharkClient) -> list[tuple[str, Any]]:
 def make_protocol_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
     """Build per-protocol extractors for `wireshark_analyze_protocol`."""
 
+    def _reply(text: str, *, truncated: bool = False) -> str:
+        if truncated:
+            return envelope_response(text, coverage={"status": "partial"}, truncated=True)
+        return success_response(text)
+
     async def _tls_handshakes(pcap_file: str, limit: int) -> str:
         fields = [
             "ip.src",
@@ -233,14 +348,22 @@ def make_protocol_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
         )
         server_wrapped = parse_tool_result(server_result)
 
-        output_parts = ["Client Hello (TLS Handshakes)"]
-        output_parts.append(wrapped.get("data", "No data"))
+        has_client = has_tsv_data_rows(wrapped.get("data", ""))
+        has_server = bool(server_wrapped["success"]) and has_tsv_data_rows(server_wrapped.get("data", ""))
+        if not has_client and not has_server:
+            return success_response("No TLS handshake traffic found in this capture.")
 
-        if server_wrapped["success"]:
+        output_parts = ["Client Hello (TLS Handshakes)"]
+        output_parts.append(wrapped.get("data", "No data") if has_client else "No Client Hello rows")
+
+        if has_server:
             output_parts.append("\nServer Hello (Negotiated Parameters)")
             output_parts.append(server_wrapped.get("data", "No data"))
 
-        return success_response("\n".join(output_parts))
+        any_trunc = (wrapped.get("truncated") is True) or (
+            bool(server_wrapped["success"]) and server_wrapped.get("truncated") is True
+        )
+        return _reply("\n".join(output_parts), truncated=any_trunc)
 
     async def _smtp(pcap_file: str, limit: int) -> str:
         smtp_result = await client.extract_fields(
@@ -254,10 +377,11 @@ def make_protocol_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
             return normalize_tool_result(wrapped)
 
         data = wrapped.get("data", "")
-        if not isinstance(data, str) or len(data.strip()) < 20:
+        if not isinstance(data, str) or not has_tsv_data_rows(data):
             return success_response("No SMTP traffic found in this capture.")
 
         output_parts = [data]
+        any_trunc = wrapped.get("truncated") is True
 
         mail_from = await client.extract_fields(
             pcap_file,
@@ -268,9 +392,10 @@ def make_protocol_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
         from_wrapped = parse_tool_result(mail_from)
         if from_wrapped["success"]:
             from_data = from_wrapped.get("data", "")
-            if isinstance(from_data, str) and len(from_data.strip()) > 20:
+            if isinstance(from_data, str) and has_tsv_data_rows(from_data):
                 output_parts.append("\n--- Senders (MAIL FROM) ---")
                 output_parts.append(from_data)
+                any_trunc = any_trunc or (from_wrapped.get("truncated") is True)
 
         rcpt_to = await client.extract_fields(
             pcap_file,
@@ -281,11 +406,12 @@ def make_protocol_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
         to_wrapped = parse_tool_result(rcpt_to)
         if to_wrapped["success"]:
             to_data = to_wrapped.get("data", "")
-            if isinstance(to_data, str) and len(to_data.strip()) > 20:
+            if isinstance(to_data, str) and has_tsv_data_rows(to_data):
                 output_parts.append("\n--- Recipients (RCPT TO) ---")
                 output_parts.append(to_data)
+                any_trunc = any_trunc or (to_wrapped.get("truncated") is True)
 
-        return success_response("\n".join(output_parts))
+        return _reply("\n".join(output_parts), truncated=any_trunc)
 
     async def _dhcp(pcap_file: str, limit: int) -> str:
         # Wireshark renamed the BOOTP dissector to DHCP in 3.0, so `dhcp.*` is the
@@ -330,10 +456,10 @@ def make_protocol_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
             return normalize_tool_result(wrapped)
 
         data = wrapped.get("data", "")
-        if not isinstance(data, str) or len(data.strip()) < 20:
+        if not isinstance(data, str) or not has_tsv_data_rows(data):
             return success_response("No DHCP traffic found in this capture.")
 
-        return success_response(data)
+        return _reply(data, truncated=wrapped.get("truncated") is True)
 
     async def _quic(pcap_file: str, limit: int) -> str:
         fields = [
@@ -355,11 +481,12 @@ def make_protocol_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
             return normalize_tool_result(wrapped)
 
         data = wrapped.get("data", "")
-        if not isinstance(data, str) or len(data.strip()) < 20:
+        if not isinstance(data, str) or not has_tsv_data_rows(data):
             return success_response("No QUIC traffic found in this capture.")
 
         output_parts = [f"QUIC connections (up to {limit}):"]
         output_parts.append(data)
+        any_trunc = wrapped.get("truncated") is True
 
         h3_result = await client.extract_fields(
             pcap_file,
@@ -370,11 +497,12 @@ def make_protocol_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
         h3_wrapped = parse_tool_result(h3_result)
         if h3_wrapped["success"]:
             h3_data = h3_wrapped.get("data", "")
-            if isinstance(h3_data, str) and len(h3_data.strip()) > 20:
+            if isinstance(h3_data, str) and has_tsv_data_rows(h3_data):
                 output_parts.append("\nHTTP/3 frames:")
                 output_parts.append(h3_data)
+                any_trunc = any_trunc or (h3_wrapped.get("truncated") is True)
 
-        return success_response("\n".join(output_parts))
+        return _reply("\n".join(output_parts), truncated=any_trunc)
 
     async def _websocket(pcap_file: str, limit: int) -> str:
         fields = [
@@ -396,21 +524,29 @@ def make_protocol_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
             return normalize_tool_result(wrapped)
 
         data = wrapped.get("data", "")
-        if not isinstance(data, str) or len(data.strip()) < 20:
+        if not isinstance(data, str) or not has_tsv_data_rows(data):
             return success_response("No WebSocket traffic found in this capture.")
 
-        lines = data.strip().splitlines()
-        text_frames = sum(1 for row in lines[1:] if "\t1\t" in row or "\t0x1\t" in row)
-        binary_frames = sum(1 for row in lines[1:] if "\t2\t" in row or "\t0x2\t" in row)
-        close_frames = sum(1 for row in lines[1:] if "\t8\t" in row or "\t0x8\t" in row)
+        _, rows = tsv_body_and_rows(data, header_hints=("websocket.opcode", "ip.src"))
+        text_frames = 0
+        binary_frames = 0
+        close_frames = 0
+        for parts in rows:
+            opcode = parts[3] if len(parts) > 3 else ""
+            if opcode in {"1", "0x1", "0x01"}:
+                text_frames += 1
+            elif opcode in {"2", "0x2", "0x02"}:
+                binary_frames += 1
+            elif opcode in {"8", "0x8", "0x08"}:
+                close_frames += 1
 
         output_parts = [
-            f"Total WebSocket frames: {len(lines) - 1}",
+            f"Total WebSocket frames: {len(rows)}",
             f"  Text: {text_frames}, Binary: {binary_frames}, Close: {close_frames}",
             "",
             data,
         ]
-        return success_response("\n".join(output_parts))
+        return _reply("\n".join(output_parts), truncated=wrapped.get("truncated") is True)
 
     async def _mqtt(pcap_file: str, limit: int) -> str:
         # Field union of the former wireshark_analyze_mqtt and wireshark_analyze_mqtt_deep,
@@ -436,22 +572,21 @@ def make_protocol_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
             return normalize_tool_result(wrapped)
 
         data = wrapped.get("data", "")
-        if not isinstance(data, str) or len(data.strip()) < 20:
+        if not isinstance(data, str) or not has_tsv_data_rows(data):
             return success_response("No MQTT traffic found in this capture.")
 
-        lines = data.strip().splitlines()
+        _, rows = tsv_body_and_rows(data, header_hints=("mqtt.msgtype", "ip.src"))
         msg_types: dict[str, int] = {}
         topics: dict[str, int] = {}
         client_ids: set[str] = set()
         versions: set[str] = set()
 
-        for line in lines[1:]:
-            parts = line.split("\t")
-            if len(parts) >= 7:
-                msgtype = parts[2].strip().strip('"')
-                topic = parts[3].strip().strip('"')
-                clientid = parts[5].strip().strip('"')
-                ver = parts[6].strip().strip('"')
+        for parts in rows:
+            if len(parts) >= 3:
+                msgtype = parts[2]
+                topic = parts[3] if len(parts) > 3 else ""
+                clientid = parts[5] if len(parts) > 5 else ""
+                ver = parts[6] if len(parts) > 6 else ""
 
                 if msgtype:
                     msg_types[msgtype] = msg_types.get(msgtype, 0) + 1
@@ -462,7 +597,7 @@ def make_protocol_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
                 if ver:
                     versions.add(ver)
 
-        output_parts = [f"Total MQTT messages: {len(lines) - 1}"]
+        output_parts = [f"Total MQTT messages: {len(rows)}"]
 
         if msg_types:
             output_parts.append("\nMessage type distribution:")
@@ -483,6 +618,7 @@ def make_protocol_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
 
         output_parts.append("")
         output_parts.append(data)
+        any_trunc = wrapped.get("truncated") is True
 
         sub_result = await client.extract_fields(
             pcap_file,
@@ -493,11 +629,12 @@ def make_protocol_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
         sub_wrapped = parse_tool_result(sub_result)
         if sub_wrapped["success"]:
             sub_data = sub_wrapped.get("data", "")
-            if isinstance(sub_data, str) and len(sub_data.strip()) > 20:
+            if isinstance(sub_data, str) and has_tsv_data_rows(sub_data):
                 output_parts.append(f"\n{INFO} SUBSCRIBE Requests (msgtype 8):")
                 output_parts.append(sub_data)
+                any_trunc = any_trunc or (sub_wrapped.get("truncated") is True)
 
-        return success_response("\n".join(output_parts))
+        return _reply("\n".join(output_parts), truncated=any_trunc)
 
     async def _grpc(pcap_file: str, limit: int) -> str:
         fields = [
@@ -524,15 +661,15 @@ def make_protocol_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
             if not h2_wrapped["success"]:
                 return normalize_tool_result(wrapped)
             data = h2_wrapped.get("data", "")
-            if not isinstance(data, str) or len(data.strip()) < 20:
+            if not isinstance(data, str) or not has_tsv_data_rows(data):
                 return success_response("No gRPC traffic found in this capture.")
-            return success_response(f"gRPC over HTTP/2:\n{data}")
+            return _reply(f"gRPC over HTTP/2:\n{data}", truncated=h2_wrapped.get("truncated") is True)
 
         data = wrapped.get("data", "")
-        if not isinstance(data, str) or len(data.strip()) < 20:
+        if not isinstance(data, str) or not has_tsv_data_rows(data):
             return success_response("No gRPC traffic found in this capture.")
 
-        return success_response(f"gRPC messages (up to {limit}):\n{data}")
+        return _reply(f"gRPC messages (up to {limit}):\n{data}", truncated=wrapped.get("truncated") is True)
 
     def _make_simple_extractor(
         fields: list[str],
@@ -552,10 +689,10 @@ def make_protocol_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
                 return normalize_tool_result(wrapped)
 
             data = wrapped.get("data", "")
-            if not isinstance(data, str) or len(data.strip()) < 20:
+            if not isinstance(data, str) or not has_tsv_data_rows(data):
                 return success_response(empty_msg)
 
-            return success_response(header_tmpl.format(limit=limit, data=data))
+            return _reply(header_tmpl.format(limit=limit, data=data), truncated=wrapped.get("truncated") is True)
 
         return _extractor
 

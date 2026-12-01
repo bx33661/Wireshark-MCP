@@ -31,11 +31,12 @@ def run_one(index: int, capture: Path, root: Path, *, tshark: str, limits: dict)
     except (OSError, ValueError) as exc:
         return {**entry, "status": "error", "coverage": "partial", "returncode": None, "error": str(exc)}
     record = run_tshark.execute(identity, run_dir, tshark=tshark, **limits)
+    status = "error" if record["input_changed"] else record["execution"]["status"]
     return {
         **entry,
         "sha256": identity["sha256"],
         "size": identity["size"],
-        "status": record["execution"]["status"],
+        "status": status,
         "coverage": record["coverage"]["status"],
         "returncode": record["execution"]["returncode"],
         "input_changed": record["input_changed"],

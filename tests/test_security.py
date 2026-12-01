@@ -1,5 +1,7 @@
 """Tests for security tools and credential extraction."""
 
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -85,3 +87,124 @@ class TestExtractCredentials:
         assert parsed["data"]["findings"] == []
         assert "No plaintext credentials" in parsed["data"]["summary"]
         assert parsed["coverage"]["status"] == "complete"
+
+    def test_mask_secret_does_not_leak_colons_in_password(self) -> None:
+        assert mask_secret("admin:p@ss:secret") == "admin:p**********"
+        assert mask_secret("my:ftp:pass", user_pass=False) == "m**********"
+
+    @pytest.mark.asyncio
+    async def test_extract_credentials_strips_footers_and_uses_telnet_filter(self) -> None:
+        mock_client = AsyncMock()
+        mock_client.extract_fields.side_effect = [
+            success_response(
+                "frame.number\ttcp.stream\tip.src\tip.dst\thttp.authbasic\n"
+                "1\t0\t10.0.0.1\t10.0.0.2\tadmin:p@ss:extra\n\n"
+                "[Showing 2/10 lines. Next: offset=2]"
+            ),
+            success_response("1\t0\t10.0.0.1\t10.0.0.2\tftp:secret:val\n\n[Showing 1/5 lines. Next: offset=1]"),
+        ]
+        mock_client.search_packet_contents.return_value = success_response(
+            "No.\tTime\tSource\tDestination\tProtocol\tLength\tInfo\n"
+            "9\t0.10\t10.0.0.1\t10.0.0.2\tTELNET\t64\tTelnet Data ... login:"
+        )
+
+        tools = dict(make_security_tools(mock_client))
+        parsed = parse_tool_result(await tools["wireshark_extract_credentials"]("test.pcap"))
+        ev = parsed["data"]["findings"][0]["evidence"]
+        http_ev = next(e for e in ev if e["protocol"] == "HTTP")
+        ftp_ev = next(e for e in ev if e["protocol"] == "FTP")
+        telnet_ev = next(e for e in ev if e["protocol"] == "Telnet")
+        assert http_ev["value"] == "admin:p*********"
+        assert ftp_ev["value"] == "f*************"
+        assert telnet_ev["frame"] == 9
+        call_kwargs = mock_client.search_packet_contents.call_args.kwargs
+        assert call_kwargs["scope"] == "filter"
+        assert "telnet &&" in mock_client.search_packet_contents.call_args.args[1]
+
+    @pytest.mark.asyncio
+    async def test_yara_scan_stages_exports_survives_bad_user_rule_and_normalizes_severity(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import types
+
+        from wireshark_mcp.tools import yara_scan
+
+        dest = tmp_path / "exported"
+        dest.mkdir()
+        pre_existing = dest / "pre_existing_host_file.txt"
+        pre_existing.write_text("unrelated file", encoding="utf-8")
+
+        fake_home = tmp_path / "home"
+        user_yara_dir = fake_home / ".wireshark-mcp" / "yara"
+        user_yara_dir.mkdir(parents=True)
+        (user_yara_dir / "broken.yar").write_text("BROKEN SYNTAX {{{", encoding="utf-8")
+        (user_yara_dir / "custom.yar").write_text(
+            'rule Custom { strings: $a = "evil" condition: $a }', encoding="utf-8"
+        )
+        monkeypatch.setattr(yara_scan.Path, "home", classmethod(lambda _cls: fake_home))
+
+        compiled_calls: list[dict[str, str]] = []
+        scanned_files: list[str] = []
+
+        class _FakeRules:
+            def match(self, path: str) -> list[Any]:
+                scanned_files.append(Path(path).name)
+                return [
+                    types.SimpleNamespace(
+                        rule="UpperCaseRule",
+                        meta={"severity": "HIGH", "category": "malware", "description": "Detected payload"},
+                    )
+                ]
+
+        def fake_compile(*, source: str | None = None, sources: dict[str, str] | None = None) -> Any:
+            if source is not None:
+                if "BROKEN" in source:
+                    raise ValueError("syntax error")
+                return object()
+            assert sources is not None
+            compiled_calls.append(dict(sources))
+            return _FakeRules()
+
+        monkeypatch.setattr(yara_scan, "_YARA_AVAILABLE", True)
+        monkeypatch.setattr(yara_scan, "_yara_module", types.SimpleNamespace(compile=fake_compile))
+        monkeypatch.setattr(yara_scan, "_compiled_rules", None)
+
+        from unittest.mock import Mock
+
+        mock_client = AsyncMock()
+        mock_client._validate_output_dir = Mock(return_value={"success": True})
+
+        def make_temp(prefix: str = "") -> dict[str, Any]:
+            d = tmp_path / f"{prefix}stage"
+            d.mkdir(exist_ok=True)
+            return {"success": True, "path": str(d)}
+
+        mock_client._create_temporary_output_dir = Mock(side_effect=make_temp)
+        mock_client._safe_cli_path = Mock(side_effect=lambda p: str(p))
+
+        async def fake_export(_pcap: str, _proto: str, export_dir: str) -> str:
+            (Path(export_dir) / "fresh_payload.bin").write_bytes(b"evil")
+            return success_response("Exported 1 object")
+
+        mock_client.export_objects.side_effect = fake_export
+
+        tools = dict(yara_scan.make_yara_tools(mock_client))
+        parsed = parse_tool_result(await tools["wireshark_yara_scan"]("cap.pcap", dest_dir=str(dest)))
+
+        assert parsed["success"] is True
+        assert scanned_files == ["fresh_payload.bin"]
+        assert "pre_existing_host_file.txt" not in scanned_files
+        assert (dest / "fresh_payload.bin").is_file()
+        assert compiled_calls and "builtin_basic" in compiled_calls[0] and "user_custom" in compiled_calls[0]
+        assert "user_broken" not in compiled_calls[0]
+        assert parsed["data"]["findings"][0]["severity"] == "high"
+        assert "Severity breakdown: high: 1" in parsed["data"]["summary"]
+
+        # 0 exported objects keeps canonical {findings: [], summary: ...} shape
+        async def fake_empty_export(_pcap: str, _proto: str, _export_dir: str) -> str:
+            return success_response("Exported 0 objects")
+
+        mock_client.export_objects.side_effect = fake_empty_export
+        empty_parsed = parse_tool_result(await tools["wireshark_yara_scan"]("cap.pcap"))
+        assert empty_parsed["data"]["findings"] == []
+        assert "nothing to scan" in empty_parsed["data"]["summary"]

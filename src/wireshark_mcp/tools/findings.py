@@ -112,12 +112,13 @@ def finalize_findings(tool: str, pcap_file: str, findings: list[Finding], catego
         if category:
             finding.setdefault("category", category)
         finding["tool"] = tool
-        category = finding.get("category")
-        if category and category in ATTACK_TECHNIQUES and finding.get("severity") != "info":
-            finding.setdefault("mitre_attack", list(ATTACK_TECHNIQUES[category]))
-        commands = reproduce_commands(pcap_file, finding["evidence"])
-        if commands:
-            finding["reproduce"] = commands
+        resolved_category = finding.get("category")
+        if resolved_category and resolved_category in ATTACK_TECHNIQUES and finding.get("severity") != "info":
+            finding.setdefault("mitre_attack", list(ATTACK_TECHNIQUES[resolved_category]))
+        if "reproduce" not in finding:
+            commands = reproduce_commands(pcap_file, finding["evidence"])
+            if commands:
+                finding["reproduce"] = commands
         finding["id"] = finding_id(tool, finding)
     return findings
 
@@ -152,15 +153,21 @@ def render_findings_markdown(findings: list[Finding], max_evidence: int = 5) -> 
     return "\n".join(lines)
 
 
-def mask_secret(secret: str, keep_chars: int = 1) -> str:
+def _mask_token(val: str, keep_chars: int = 1) -> str:
+    if not val:
+        return ""
+    if len(val) <= 2:
+        return "**"
+    visible = min(keep_chars, max(1, len(val) // 3))
+    return val[:visible] + "*" * (len(val) - visible)
+
+
+def mask_secret(secret: str, keep_chars: int = 1, *, user_pass: bool = True) -> str:
     """Mask sensitive credentials while preserving structure for investigation."""
     s = secret.strip()
     if not s:
         return ""
-    if ":" in s:
+    if user_pass and ":" in s:
         user, passw = s.split(":", 1)
-        return f"{user}:{mask_secret(passw, keep_chars=keep_chars)}"
-    if len(s) <= 2:
-        return "**"
-    visible = min(keep_chars, max(1, len(s) // 3))
-    return s[:visible] + "*" * (len(s) - visible)
+        return f"{user}:{_mask_token(passw, keep_chars=keep_chars)}"
+    return _mask_token(s, keep_chars=keep_chars)

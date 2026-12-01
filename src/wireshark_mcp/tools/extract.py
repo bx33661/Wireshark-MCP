@@ -74,9 +74,11 @@ def register_extract_tools(
     @mcp.tool()
     async def wireshark_get_packet_context(pcap_file: str, frame_number: int, count: int = 5) -> str:
         """[Context] Packets surrounding a specific frame (count before and after)."""
-        start = max(1, frame_number - count)
-        limit = count * 2 + 1
-        d_filter = f"frame.number >= {start}"
+        span = max(0, count)
+        start = max(1, frame_number - span)
+        end = frame_number + span
+        limit = (end - start + 1) + 1  # account for the TSV header line
+        d_filter = f"frame.number >= {start} && frame.number <= {end}"
         return normalize_tool_result(
             await client.get_packet_list(pcap_file, limit=limit, offset=0, display_filter=d_filter)
         )
@@ -144,22 +146,27 @@ def register_extract_tools(
 def make_extract_tools(client: TSharkClient) -> list[tuple[str, Any]]:
     """Build extract tools."""
 
-    async def wireshark_extract_http_requests(pcap_file: str, limit: int = 100) -> str:
-        """[HTTP] Extract HTTP request details (method, URI, host, user-agent) as TSV."""
+    async def wireshark_extract_http_requests(pcap_file: str, limit: int = 100, offset: int = 0) -> str:
+        """[HTTP] HTTP requests as TSV (limit/offset include header)."""
         return normalize_tool_result(
             await client.extract_fields(
                 pcap_file,
                 ["http.request.method", "http.request.uri", "http.host", "http.user_agent"],
                 display_filter="http.request",
                 limit=limit,
+                offset=offset,
             )
         )
 
-    async def wireshark_extract_dns_queries(pcap_file: str, limit: int = 100) -> str:
-        """[DNS] Extract DNS query details (name, type, response flag) as TSV."""
+    async def wireshark_extract_dns_queries(pcap_file: str, limit: int = 100, offset: int = 0) -> str:
+        """[DNS] DNS queries as TSV (limit/offset include header)."""
         return normalize_tool_result(
             await client.extract_fields(
-                pcap_file, ["dns.qry.name", "dns.qry.type", "dns.flags.response"], display_filter="dns", limit=limit
+                pcap_file,
+                ["dns.qry.name", "dns.qry.type", "dns.flags.response"],
+                display_filter="dns",
+                limit=limit,
+                offset=offset,
             )
         )
 

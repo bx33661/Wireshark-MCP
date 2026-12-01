@@ -42,7 +42,7 @@ and 3.0 refuses a non-loopback bind unless `--allow-insecure-http` is supplied.
 Pull the official multi-platform image from GitHub Container Registry:
 
 ```sh
-docker pull ghcr.io/bx33661/wireshark-mcp:4.0.0
+docker pull ghcr.io/bx33661/wireshark-mcp:4.1.0
 ```
 
 Mount captures read-only and limit the server's allowed directories:
@@ -52,7 +52,7 @@ docker run --rm -p 127.0.0.1:8080:8080 \
   -v "$PWD/captures:/captures:ro" \
   -v "$PWD/results:/results" \
   -e WIRESHARK_MCP_ALLOWED_DIRS=/captures,/results \
-  ghcr.io/bx33661/wireshark-mcp:4.0.0
+  ghcr.io/bx33661/wireshark-mcp:4.1.0
 ```
 
 The image defaults to Streamable HTTP on port 8080 with the `analysis` profile
@@ -77,7 +77,7 @@ docker run --rm -p 127.0.0.1:8080:8080 \
   -v "$PWD/results:/results" \
   -v wireshark-index:/index \
   -e WIRESHARK_MCP_ALLOWED_DIRS=/captures,/results \
-  ghcr.io/bx33661/wireshark-mcp:4.0.0
+  ghcr.io/bx33661/wireshark-mcp:4.1.0
 ```
 
 File-creating tools are disabled until `WIRESHARK_MCP_ALLOWED_DIRS` names existing
@@ -108,9 +108,11 @@ running `install` in a managed image.
 
 ## Recovery
 
-The installer writes configuration atomically but does not keep a rollback
-archive. Back up managed client configuration before installation. To remove the
-server entry later, run:
+Before modifying an existing config file, the installer creates an exclusive
+same-directory `*.wireshark-mcp-*.bak` copy of the original bytes (not deleted
+automatically; note that backups may retain other servers' credentials, see
+[installation guide](installation.md)). Copy the backup over `path` to restore
+the full file, or run:
 
 ```sh
 wireshark-mcp uninstall --client cursor

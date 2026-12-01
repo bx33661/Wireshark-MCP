@@ -6,6 +6,11 @@ from ..tshark.client import TSharkClient
 from .envelope import normalize_tool_result
 
 
+def _encode_wpa_uat_component(value: str) -> str:
+    """Percent-encode '%' and ':' for Wireshark's ``80211_keys`` ``wpa-pwd`` UAT parser."""
+    return value.replace("%", "%25").replace(":", "%3a")
+
+
 def register_advanced_tools(mcp: MCPServer, client: TSharkClient) -> None:
 
     @mcp.tool()
@@ -39,17 +44,20 @@ def register_advanced_tools(mcp: MCPServer, client: TSharkClient) -> None:
         )
 
     @mcp.tool()
-    async def wireshark_decrypt_tls(pcap_file: str, keylog_file: str, display_filter: str = "") -> str:
+    async def wireshark_decrypt_tls(
+        pcap_file: str, keylog_file: str, display_filter: str = "", limit: int = 100
+    ) -> str:
         """[Decrypt] Decrypt TLS traffic using SSLKEYLOGFILE, show HTTP data."""
-        return normalize_tool_result(await client.decrypt_tls_traffic(pcap_file, keylog_file, display_filter))
+        return normalize_tool_result(await client.decrypt_tls_traffic(pcap_file, keylog_file, display_filter, limit))
 
     @mcp.tool()
     async def wireshark_decrypt_wpa(
-        pcap_file: str, wpa_passphrase: str, ssid: str = "", display_filter: str = ""
+        pcap_file: str, wpa_passphrase: str, ssid: str = "", display_filter: str = "", limit: int = 100
     ) -> str:
         """[Decrypt] Decrypt WPA/WPA2 traffic with passphrase (+SSID)."""
-        key = f"{wpa_passphrase}:{ssid}" if ssid else wpa_passphrase
-        return normalize_tool_result(await client.decrypt_wpa_traffic(pcap_file, [key], display_filter))
+        encoded_pass = _encode_wpa_uat_component(wpa_passphrase)
+        key = f"{encoded_pass}:{_encode_wpa_uat_component(ssid)}" if ssid else encoded_pass
+        return normalize_tool_result(await client.decrypt_wpa_traffic(pcap_file, [key], display_filter, limit))
 
     @mcp.tool()
     async def wireshark_extract_frames(pcap_file: str, output_file: str, frame_ranges: str) -> str:

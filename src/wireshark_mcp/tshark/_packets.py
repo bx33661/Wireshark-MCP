@@ -22,23 +22,24 @@ class PacketsMixin(_ClientProtocol):
         if not validation["success"]:
             return json.dumps(validation)
 
-        cmd = [self.tshark_path, "-r", pcap_file, "-T", "json"]
+        cmd = [self.tshark_path, "-r", self._safe_cli_path(pcap_file), "-T", "json"]
 
         if display_filter:
             cmd.extend(["-Y", display_filter])
-
-        if limit > 0:
+        elif limit > 0:
             cmd.extend(["-c", str(limit + offset)])
 
         result = await self._run_command(cmd)
 
-        if offset > 0:
+        if display_filter or offset > 0:
             ok, text = self._unwrap(result)
             if ok:
                 try:
                     packets = json.loads(text)
                     if isinstance(packets, list):
-                        return self._ok(json.dumps(packets[offset:]))
+                        sliced = packets[offset : offset + limit] if limit > 0 else packets[offset:]
+                        truncated = limit > 0 and len(packets) > offset + limit
+                        return self._ok(json.dumps(sliced), truncated=truncated)
                 except json.JSONDecodeError:
                     pass
 
@@ -70,7 +71,7 @@ class PacketsMixin(_ClientProtocol):
                 "_ws.col.Info",
             ]
 
-        cmd = [self.tshark_path, "-r", pcap_file, "-T", "fields"]
+        cmd = [self.tshark_path, "-r", self._safe_cli_path(pcap_file), "-T", "fields"]
         for f in fields:
             cmd.extend(["-e", f])
 
@@ -95,7 +96,7 @@ class PacketsMixin(_ClientProtocol):
         cmd = [
             self.tshark_path,
             "-r",
-            pcap_file,
+            self._safe_cli_path(pcap_file),
             "-Y",
             f"frame.number == {frame_number}",
             "-T",
@@ -117,7 +118,7 @@ class PacketsMixin(_ClientProtocol):
         cmd = [
             self.tshark_path,
             "-r",
-            pcap_file,
+            self._safe_cli_path(pcap_file),
             "-Y",
             f"frame.number == {frame_number}",
             "-x",

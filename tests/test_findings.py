@@ -127,6 +127,36 @@ async def test_arp_conflict_becomes_candidate_finding() -> None:
     assert [item["frame"] for item in finding["evidence"]] == [1, 2]
 
 
+def test_finalize_findings_keeps_default_category_per_item() -> None:
+    mixed = finalize_findings(
+        "tool",
+        "c.pcap",
+        [
+            Finding(observation="custom", severity="low", confidence="candidate", category="exfiltration"),
+            Finding(observation="defaulted", severity="high", confidence="candidate"),
+        ],
+        category="port_scan",
+    )
+    assert mixed[0]["category"] == "exfiltration"
+    assert mixed[1]["category"] == "port_scan"
+    assert mixed[1]["mitre_attack"] == ["T1046"]
+
+
+@pytest.mark.asyncio
+async def test_arp_spoofing_ignores_rfc5227_zero_source_probes() -> None:
+    rows = [
+        "arp.src.hw_mac\tarp.src.proto_ipv4\tarp.dst.proto_ipv4\tarp.opcode\tframe.number",
+        "aa:aa:aa:aa:aa:01\t0.0.0.0\t0.0.0.0\t1\t1",
+        "bb:bb:bb:bb:bb:02\t0.0.0.0\t10.0.0.5\t1\t2",
+    ]
+    client = AsyncMock()
+    client.extract_fields.return_value = success_response("\n".join(rows))
+    tools = dict(make_protocol_tools(client))
+    parsed = parse_tool_result(await tools["wireshark_detect_arp_spoofing"]("cap.pcap"))
+    assert parsed["data"]["findings"] == []
+    assert "Gratuitous ARP: 0" in parsed["data"]["summary"]
+
+
 @pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not installed")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

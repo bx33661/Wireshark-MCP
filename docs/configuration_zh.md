@@ -60,7 +60,7 @@
 
 实时抓包在找到 `dumpcap` 时使用它，否则使用 `tshark`。`dumpcap` 不加载 extcap 接口（USBPcap、`sshdump`、`etwdump`、`ciscodump` 等），如需列出并抓取这些接口，请设置 `WIRESHARK_MCP_CAPTURE_BACKEND=tshark`。其他取值保持默认行为。
 
-`wireshark-mcp doctor` 会列出每个程序找到的位置以及是通过哪个变量找到的。
+`wireshark-mcp doctor` 会列出每个程序解析到的可执行文件路径、当前抓包后端，以及缺失或不可执行环境变量覆盖时的告警。
 
 ## 上限
 

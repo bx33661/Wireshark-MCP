@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from ._clients import is_client_detected
 from ._config_edit import has_entry, render_update
 from ._writer import _write_text_config
 
@@ -32,15 +33,15 @@ def configure_clients(
             resolved = path.resolve()
             if root is not None and not resolved.is_relative_to(root):
                 raise ValueError("Project configuration resolves outside the selected project")
+            if path.is_symlink():
+                raise ValueError("Configuration is a symlink; manage its target explicitly")
             if resolved in paths:
                 row.update(status="shared_target", detail=f"same configuration as {paths[resolved]}")
                 continue
-            paths[resolved] = name
-            if path.is_symlink():
-                raise ValueError("Configuration is a symlink; manage its target explicitly")
-            if not path.parent.is_dir() and scope == "global":
+            if scope == "global" and not is_client_detected(name, directory, filename):
                 row.update(status="not_detected", detail="config dir not found")
                 continue
+            paths[resolved] = name
             before = path.read_bytes() if path.exists() else None
             content = before.decode("utf-8-sig") if before is not None else ""
             present = has_entry(content, name, scope=scope, toml=path.suffix == ".toml")

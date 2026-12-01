@@ -5,8 +5,13 @@ from __future__ import annotations
 import asyncio
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+from wireshark_mcp.installer._clients import _get_client_configs, _normalize_client_key, get_client_configs
 from wireshark_mcp.server import _build_server
+
+if TYPE_CHECKING:
+    import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 CURRENT_DOCS = (
@@ -40,12 +45,22 @@ CURRENT_DOCS = (
     ROOT / "docs" / "skills_zh.md",
     ROOT / "docs" / "agent-evaluation.md",
     ROOT / "docs" / "agent-evaluation_zh.md",
+    ROOT / "docs" / "agent-evaluation-results.md",
+    ROOT / "docs" / "agent-evaluation-results_zh.md",
+    ROOT / "docs" / "analysis-path-benchmark.md",
+    ROOT / "docs" / "analysis-path-benchmark_zh.md",
     ROOT / "docs" / "configuration.md",
     ROOT / "docs" / "configuration_zh.md",
     ROOT / "docs" / "capture-index.md",
     ROOT / "docs" / "capture-index_zh.md",
     ROOT / "docs" / "findings-and-cases.md",
     ROOT / "docs" / "findings-and-cases_zh.md",
+    ROOT / "docs" / "installation.md",
+    ROOT / "docs" / "installation_zh.md",
+    ROOT / "docs" / "plugin-installation.md",
+    ROOT / "docs" / "plugin-installation_zh.md",
+    ROOT / "docs" / "security-hardening-v3.md",
+    ROOT / "docs" / "security-hardening-v3_zh.md",
     ROOT / "docs" / "compatibility-matrix.md",
     ROOT / "docs" / "archive" / "README.md",
     *sorted((ROOT / "skills").rglob("*.md")),
@@ -103,3 +118,51 @@ def test_current_documentation_does_not_restore_removed_interfaces() -> None:
                 offenders.append(f"{document.relative_to(ROOT)}: {value} ({reason})")
 
     assert not offenders, "stale documentation interfaces:\n" + "\n".join(offenders)
+
+
+def test_documented_installer_client_flags_are_supported(monkeypatch: pytest.MonkeyPatch) -> None:
+    slugs: set[str] = set()
+    for document in CURRENT_DOCS:
+        for match in re.finditer(r"--client\s+([A-Za-z0-9_.-]+)", _text(document)):
+            slug = match.group(1)
+            if slug in {"NAME", "all"}:
+                continue
+            slugs.add(slug)
+
+    assert slugs
+    unsupported: list[str] = []
+    for slug in sorted(slugs):
+        matched = False
+        for plat in ("darwin", "linux", "win32"):
+            monkeypatch.setattr("wireshark_mcp.installer._clients.sys.platform", plat)
+            try:
+                if get_client_configs([slug]):
+                    matched = True
+                    break
+            except ValueError:
+                continue
+        if not matched:
+            unsupported.append(slug)
+
+    assert not unsupported, f"documented --client values rejected by installer on all platforms: {unsupported}"
+
+
+def test_manual_configuration_does_not_claim_unimplemented_installer_targets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    supported_keys: set[str] = set()
+    for plat in ("darwin", "linux", "win32"):
+        monkeypatch.setattr("wireshark_mcp.installer._clients.sys.platform", plat)
+        supported_keys.update(_normalize_client_key(name) for name in _get_client_configs())
+
+    for doc_name in ("manual-configuration.md", "manual-configuration_zh.md"):
+        content = _text(ROOT / "docs" / doc_name)
+        assert "Pi Agent (manual extension)" not in content
+        assert "Other / Manual setup" not in content
+
+        sections = re.split(r"(?m)^###\s+(.+)$", content)
+        for heading, body in zip(sections[1::2], sections[2::2], strict=False):
+            if any(phrase in body for phrase in ("The installer writes", "安装器会把", "Select **", "选择 **")):
+                assert _normalize_client_key(heading.strip()) in supported_keys, (
+                    f"{doc_name} section {heading!r} claims installer support not present in _clients.py"
+                )

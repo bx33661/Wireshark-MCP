@@ -32,7 +32,7 @@ def _q(name: str) -> str:
 
 
 def window_sql(fields: list[str], where_sql: str) -> str:
-    select = ", ".join(f"COALESCE({_q(field)}, '')" for field in fields)
+    select = ", ".join(_q(field) for field in fields)
     return (
         f"SELECT {select} FROM packets WHERE {where_sql} "  # nosec B608
         f'ORDER BY TRY_CAST("frame.number" AS BIGINT) LIMIT ? OFFSET ?'
@@ -55,10 +55,19 @@ def render(
     """The tshark-identical result envelope, or None when tshark must answer."""
     if limit <= 0 or offset < 0 or not fields or any(not field for field in fields):
         return None
-    if handle.meta.get("rejected_rows") or any(field not in handle.columns for field in fields):
+    if (
+        handle.meta.get("rejected_rows")
+        or handle.meta.get("capture_truncated")
+        or any(field not in handle.columns for field in fields)
+    ):
         return None
     try:
-        translated = translate_filter(display_filter, set(handle.columns), set(handle.meta.get("protocols", [])))
+        translated = translate_filter(
+            display_filter,
+            set(handle.columns),
+            set(handle.meta.get("protocols", [])),
+            ambiguous_fields=set(handle.meta.get("ambiguous_filter_fields", [])),
+        )
     except UnsupportedFilter:
         return None
 
@@ -73,9 +82,9 @@ def render(
 
     lines: list[str] = ["\t".join(fields)] if offset == 0 else []
     for values in rows:
-        if any(marker in value for value in values for marker in _UNSAFE):
+        if any(value is not None and marker in value for value in values for marker in _UNSAFE):
             return None
-        lines.append("\t".join(f'"{value}"' if value else "" for value in values))
+        lines.append("\t".join("" if value is None else f'"{value}"' for value in values))
 
     total_lines = matched + 1
     truncated = total_lines - offset > limit

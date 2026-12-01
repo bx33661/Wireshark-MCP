@@ -25,9 +25,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+from ipaddress import ip_address
 from typing import TYPE_CHECKING, Any
 
 from mcp.server import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, InputRequiredResult, TextContent
 
 from .tool_annotations import annotations_for
@@ -38,6 +40,7 @@ if TYPE_CHECKING:
 
     from mcp.server.mcpserver.context import Context
     from mcp.types import Icon, ToolAnnotations
+    from starlette.applications import Starlette
 
 logger = logging.getLogger("wireshark_mcp")
 
@@ -117,6 +120,20 @@ def cap_result_text(text: str, max_chars: int) -> str:
         return smart_truncate(text, max_chars)
 
     # Payload is an envelope dict
+    def mark_coverage_partial(env: dict[str, Any]) -> None:
+        cov = env.get("coverage")
+        if isinstance(cov, dict) and cov.get("status") == "complete":
+            env["coverage"] = {**cov, "status": "partial"}
+
+    def compact_value(val: Any, *, str_limit: int = 120, list_limit: int = 3) -> Any:
+        if isinstance(val, str):
+            return smart_truncate(val, str_limit) if len(val) > str_limit else val
+        if isinstance(val, list):
+            return [compact_value(x, str_limit=str_limit, list_limit=list_limit) for x in val[:list_limit]]
+        if isinstance(val, dict):
+            return {k: compact_value(v, str_limit=str_limit, list_limit=list_limit) for k, v in list(val.items())[:20]}
+        return val
+
     if "data" in payload:
         data = payload["data"]
 
@@ -127,6 +144,7 @@ def cap_result_text(text: str, max_chars: int) -> str:
                 env = dict(payload)
                 env["data"] = data[:k]
                 env["truncated"] = True
+                mark_coverage_partial(env)
                 pag = dict(env.get("pagination") or {})
                 original_total = pag.get("total")
                 if original_total is None or not isinstance(original_total, (int, float)):
@@ -166,56 +184,83 @@ def cap_result_text(text: str, max_chars: int) -> str:
         if isinstance(data, dict):
             list_keys = [k for k, v in data.items() if isinstance(v, list) and v]
             if list_keys:
-                pref = ["groups", "records", "packets", "findings", "items", "results"]
-                target_key = next((k for k in pref if k in list_keys), list_keys[0])
+                non_finding_lists = [k for k in list_keys if k != "findings"]
+                pref = ["groups", "records", "packets", "items", "results", "rows"]
+                if non_finding_lists:
+                    target_key = next((k for k in pref if k in non_finding_lists), non_finding_lists[0])
+                else:
+                    target_key = "findings"
                 items = data[target_key]
+                has_origin_pag = isinstance(payload.get("pagination"), dict)
 
-                def render_dict_list(k: int) -> str:
+                def _apply_list_cap(base_data: dict[str, Any], k: int, subset: list[Any]) -> str:
                     env = dict(payload)
-                    new_data = dict(data)
-                    new_data[target_key] = items[:k]
+                    new_data = dict(base_data)
+                    new_data[target_key] = subset
                     new_data["truncated"] = True
                     for count_key in (f"{target_key}_returned", "groups_returned", "returned"):
                         if count_key in new_data:
                             new_data[count_key] = k
                     env["data"] = new_data
                     env["truncated"] = True
-                    pag = dict(env.get("pagination") or {})
+                    mark_coverage_partial(env)
+                    pag = dict(env.get("pagination") or {}) if has_origin_pag else {}
                     original_total = pag.get("total")
                     if original_total is None or not isinstance(original_total, (int, float)):
                         pag["total"] = len(items)
                     else:
                         pag["total"] = int(original_total)
-                    offset = int(pag.get("offset", 0)) if isinstance(pag.get("offset"), (int, float)) else 0
                     pag["returned"] = k
-                    if k < len(items):
-                        pag["next_offset"] = offset + k
-                        pag["has_more"] = True
+                    if has_origin_pag:
+                        offset = int(pag.get("offset", 0)) if isinstance(pag.get("offset"), (int, float)) else 0
+                        if k < len(items):
+                            pag["next_offset"] = offset + k
+                            pag["has_more"] = True
+                        else:
+                            pag["has_more"] = bool(pag.get("has_more", False))
                     else:
-                        pag["has_more"] = bool(pag.get("has_more", False))
+                        pag["has_more"] = k < len(items)
                     env["pagination"] = pag
                     return json.dumps(env, ensure_ascii=False, separators=(",", ":"))
 
+                def render_dict_list(k: int) -> str:
+                    return _apply_list_cap(data, k, items[:k])
+
                 if len(render_dict_list(0)) <= max_chars:
                     low, high = 0, len(items)
+                    best_k = 0
                     best = render_dict_list(0)
                     while low <= high:
                         mid = (low + high) // 2
                         cand = render_dict_list(mid)
                         if len(cand) <= max_chars:
+                            best_k = mid
                             best = cand
                             low = mid + 1
                         else:
                             high = mid - 1
+                    if best_k == 0 and target_key == "findings" and items:
+                        # Shrink sibling prose and nested evidence before losing the sole finding.
+                        shrunk_data = {
+                            k: (smart_truncate(v, 240) if isinstance(v, str) and len(v) > 240 else v)
+                            for k, v in data.items()
+                        }
+                        for ev_limit in (3, 1, 0):
+                            f0 = dict(items[0]) if isinstance(items[0], dict) else items[0]
+                            if isinstance(f0, dict):
+                                if isinstance(f0.get("evidence"), list):
+                                    f0["evidence"] = f0["evidence"][:ev_limit]
+                                if isinstance(f0.get("details"), dict):
+                                    f0["details"] = compact_value(f0["details"], str_limit=120, list_limit=3)
+                            cand_f = _apply_list_cap(shrunk_data, 1, [f0])
+                            if len(cand_f) <= max_chars:
+                                return cand_f
                     return best
 
             env = dict(payload)
             env["truncated"] = True
-            new_data = dict(data)
-            for k, v in new_data.items():
-                if isinstance(v, str) and len(v) > 100:
-                    new_data[k] = smart_truncate(v, 100)
-            env["data"] = new_data
+            mark_coverage_partial(env)
+            env["data"] = {k: compact_value(v, str_limit=100, list_limit=3) for k, v in data.items()}
             cand = json.dumps(env, ensure_ascii=False, separators=(",", ":"))
             if len(cand) <= max_chars:
                 return cand
@@ -229,6 +274,7 @@ def cap_result_text(text: str, max_chars: int) -> str:
         # Case 3: data is free-form string or primitive
         capped = dict(payload)
         capped["truncated"] = True
+        mark_coverage_partial(capped)
         source = data if isinstance(data, str) else str(data)
 
         def render_text(preview_chars: int, *, preserve_fields: bool = True) -> str:
@@ -369,6 +415,66 @@ def cap_result_text(text: str, max_chars: int) -> str:
     return smart_truncate(text, max_chars)
 
 
+_DEFAULT_LOOPBACK_HOSTS = ["127.0.0.1:*", "localhost:*", "[::1]:*", "127.0.0.1", "localhost", "[::1]"]
+_DEFAULT_LOOPBACK_ORIGINS = [
+    "http://127.0.0.1:*",
+    "http://localhost:*",
+    "http://[::1]:*",
+    "http://127.0.0.1",
+    "http://localhost",
+    "http://[::1]",
+]
+
+
+def _strip_ipv6_brackets(host: str) -> str:
+    """Strip surrounding square brackets from a bracketed IPv6 host literal."""
+    return host[1:-1] if host.startswith("[") and host.endswith("]") else host
+
+
+def normalize_bind_host(host: str) -> str:
+    """Normalize loopback spellings such as ``[::1]``, ``LOCALHOST.``, or ``0:0:0:0:0:0:0:1``."""
+    stripped = _strip_ipv6_brackets(host.strip())
+    if stripped.lower().rstrip(".") == "localhost":
+        return "localhost"
+    try:
+        return str(ip_address(stripped))
+    except ValueError:
+        return stripped or host
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return whether a bind host is unambiguously local-only."""
+    stripped = _strip_ipv6_brackets(host.strip())
+    if stripped.lower().rstrip(".") == "localhost":
+        return True
+    try:
+        ip = ip_address(stripped)
+        mapped = getattr(ip, "ipv4_mapped", None)
+        return bool(ip.is_loopback or (mapped is not None and mapped.is_loopback))
+    except ValueError:
+        return False
+
+
+def loopback_transport_security(host: str) -> TransportSecuritySettings | None:
+    """Build DNS-rebinding and Origin protection settings for any loopback bind host."""
+    if not is_loopback_host(host):
+        return None
+
+    allowed_hosts = list(_DEFAULT_LOOPBACK_HOSTS)
+    allowed_origins = list(_DEFAULT_LOOPBACK_ORIGINS)
+    norm = normalize_bind_host(host)
+    if norm not in ("127.0.0.1", "localhost", "::1"):
+        host_token = f"[{norm}]" if ":" in norm else norm
+        allowed_hosts.extend([f"{host_token}:*", host_token])
+        allowed_origins.extend([f"http://{host_token}:*", f"http://{host_token}"])
+
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+    )
+
+
 class WiresharkMCP(MCPServer):
     """MCPServer with a minimal tool schema and a hard ceiling on result size."""
 
@@ -394,6 +500,32 @@ class WiresharkMCP(MCPServer):
     def excluded_tools(self) -> frozenset[str]:
         """Tool names this server will not advertise."""
         return self._excluded_tools
+
+    def sse_app(
+        self,
+        *,
+        transport_security: TransportSecuritySettings | None = None,
+        host: str = "127.0.0.1",
+        **kwargs: Any,
+    ) -> Starlette:
+        """Apply loopback DNS-rebinding protection consistently regardless of loopback spelling."""
+        normalized = normalize_bind_host(host)
+        if transport_security is None:
+            transport_security = loopback_transport_security(host)
+        return super().sse_app(transport_security=transport_security, host=normalized, **kwargs)
+
+    def streamable_http_app(
+        self,
+        *,
+        transport_security: TransportSecuritySettings | None = None,
+        host: str = "127.0.0.1",
+        **kwargs: Any,
+    ) -> Starlette:
+        """Apply loopback DNS-rebinding protection consistently regardless of loopback spelling."""
+        normalized = normalize_bind_host(host)
+        if transport_security is None:
+            transport_security = loopback_transport_security(host)
+        return super().streamable_http_app(transport_security=transport_security, host=normalized, **kwargs)
 
     def add_tool(
         self,

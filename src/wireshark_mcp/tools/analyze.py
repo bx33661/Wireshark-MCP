@@ -78,7 +78,7 @@ def make_analyze_tools(client: TSharkClient) -> list[tuple[str, Any]]:
     }
 
     async def wireshark_analyze_protocol(pcap_file: str, protocol: Protocol, limit: int = 100) -> str:
-        """[Protocol] Analyze one protocol with preset fields and filter. Returns a summary and bounded rows; BLE values add device inventory, scanners, GATT timeline, connection lifecycle, pairing."""
+        """[Protocol] Preset protocol extractor + summary; BLE values add device inventory, scanners, GATT timeline, connections, pairing."""
         handler = handlers.get(protocol)
         if handler is None:
             return error_response(

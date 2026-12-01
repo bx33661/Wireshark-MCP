@@ -64,6 +64,13 @@ async def smoke(archive: Path, client_name: str, *, timeout: float) -> dict:
         env = os.environ.copy()
         for key in ("VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME", "UV_PROJECT_ENVIRONMENT"):
             env.pop(key, None)
+        if client_name == "claude":
+            # Verify manifest env isolation neutralizes hostile caller shell variables.
+            poison = str(base / "poisoned-python-env")
+            for key in ("VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME", "UV_PROJECT_ENVIRONMENT"):
+                env[key] = poison
+            for key, value in config.get("env", {}).items():
+                env[key] = value.replace("${CLAUDE_PLUGIN_ROOT}", str(root))
         env["WIRESHARK_MCP_ALLOWED_DIRS"] = str(workspace)
         params = StdioServerParameters(command=config["command"], args=args, cwd=str(cwd), env=env)
 

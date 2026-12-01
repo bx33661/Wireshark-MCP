@@ -7,6 +7,7 @@ import argparse
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 CATALOG = Path(__file__).resolve().parents[1] / "references" / "capability-catalog.json"
@@ -39,8 +40,17 @@ def coverage(inventory: dict, catalog: dict) -> dict:
     return {kind: sorted(set(inventory[kind]) - set(catalog[kind])) for kind in ("options", "reports", "statistics")}
 
 
+def _subprocess_kwargs() -> dict[str, int]:
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if flags:
+            return {"creationflags": flags}
+    return {}
+
+
 def collect(executable: str, timeout: float = 15) -> dict:
     results = {}
+    extra_kwargs = _subprocess_kwargs()
     for name, args in (
         ("version", ["--version"]),
         ("help", ["--help"]),
@@ -48,7 +58,12 @@ def collect(executable: str, timeout: float = 15) -> dict:
         ("statistics", ["-z", "help"]),
     ):
         p = subprocess.run(
-            [executable, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False
+            [executable, *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+            **extra_kwargs,
         )
         if len(p.stdout) + len(p.stderr) > 2 * 1024 * 1024:
             raise ValueError(f"unexpectedly large {name} discovery output")

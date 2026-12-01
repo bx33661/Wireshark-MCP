@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import tomlkit
@@ -194,6 +195,107 @@ def test_project_symlink_cannot_redirect_configuration_outside_project(tmp_path)
     configs = get_client_configs(["cursor"], scope="project", project_dir=str(project))
     report = configure_clients(configs, action="install", scope="project", dry_run=False, project_dir=str(project))
     assert report["summary"]["errors"] == 1 and not list(outside.iterdir())
+
+
+def test_symlink_error_does_not_poison_later_real_client_target(tmp_path):
+    cursor_dir = tmp_path / ".cursor"
+    cursor_dir.mkdir()
+    real_cursor = cursor_dir / "mcp.json"
+    real_cursor.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+    symlinked = tmp_path / ".mcp.json"
+    try:
+        symlinked.symlink_to(real_cursor)
+    except OSError:
+        pytest.skip("symlinks not supported on this host")
+
+    configs = get_client_configs(["claude-code", "cursor"], scope="project", project_dir=str(tmp_path))
+    report = configure_clients(configs, action="install", scope="project", dry_run=False, project_dir=str(tmp_path))
+    by_name = {row["name"]: row for row in report["clients"]}
+    assert by_name["Claude Code"]["status"] == "error"
+    assert by_name["Cursor"]["status"] == "installed"
+    assert "wireshark-mcp" in json.loads(real_cursor.read_text(encoding="utf-8"))["mcpServers"]
+
+
+def test_zed_uses_context_servers_and_parses_jsonc(tmp_path):
+    zed_dir = tmp_path / "zed"
+    zed_dir.mkdir()
+    settings = zed_dir / "settings.json"
+    settings.write_text(
+        """// Zed default JSONC settings
+{
+  /* keep comment and URL literal */
+  "theme": "One Dark",
+  "docs_url": "https://zed.dev/docs//ignored",
+  "telemetry": {
+    "metrics": false,
+  },
+}
+""",
+        encoding="utf-8",
+    )
+    configs = {"Zed": (str(zed_dir), "settings.json")}
+    report = configure_clients(configs, action="install", scope="global", dry_run=False)
+    assert report["summary"] == {"changed": 1, "planned": 0, "errors": 0, "skipped": 0}
+    parsed = json.loads(settings.read_text(encoding="utf-8"))
+    assert "wireshark-mcp" in parsed["context_servers"]
+    assert "mcp" not in parsed
+    assert parsed["docs_url"] == "https://zed.dev/docs//ignored"
+
+    bad = zed_dir / "bad.json"
+    bad.write_text("/* unterminated comment\n{}\n", encoding="utf-8")
+    bad_report = configure_clients({"Zed": (str(zed_dir), "bad.json")}, action="install", scope="global", dry_run=False)
+    assert bad_report["summary"]["errors"] == 1
+
+
+def test_claude_code_detection_requires_claude_artifacts_not_just_home(tmp_path):
+    from wireshark_mcp.installer._tui import _interactive_select_clients
+    from wireshark_mcp.installer._writer import _build_client_targets_payload
+
+    configs = {"Claude Code": (str(tmp_path), ".claude.json")}
+    with patch("wireshark_mcp.installer._clients._get_client_configs", return_value=configs):
+        assert _build_client_targets_payload()["summary"] == {"not detected": 1}
+
+    report = configure_clients(configs, action="install", scope="global", dry_run=False)
+    assert report["clients"][0]["status"] == "not_detected"
+    assert not (tmp_path / ".claude.json").exists()
+
+    (tmp_path / ".claude").mkdir()
+    with patch("wireshark_mcp.installer._clients._get_client_configs", return_value=configs):
+        assert _build_client_targets_payload()["summary"] == {"client detected": 1}
+
+    assert _interactive_select_clients(configs) is None
+
+
+@pytest.mark.parametrize("action", ["doctor", "clients"])
+def test_doctor_and_clients_json_errors_on_unknown_client(action, capsys):
+    with pytest.raises(SystemExit) as exc:
+        server.main([action, "--client", "unknown", "--format", "json"])
+    assert exc.value.code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["action"] == action
+    assert payload["status"] == "failed"
+    assert "Unknown client" in payload["error"]
+
+
+def test_tui_requires_stdout_tty_and_renders_action_prompt(monkeypatch, capsys):
+    from wireshark_mcp.installer._tui import _interactive_select_clients
+
+    configs = {"Cursor": ("/nonexistent", "mcp.json")}
+    monkeypatch.setattr("wireshark_mcp.installer._tui.sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("wireshark_mcp.installer._tui.sys.stdout.isatty", lambda: False)
+    assert _interactive_select_clients(configs, action="update") is None
+
+    with pytest.raises(SystemExit) as exc:
+        server.main(["install"])
+    assert exc.value.code == 2
+    assert "--client" in capsys.readouterr().out
+
+    monkeypatch.setattr("wireshark_mcp.installer._tui.sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("wireshark_mcp.installer._tui._supports_ansi", lambda: False)
+    monkeypatch.setattr("wireshark_mcp.installer._tui._read_key_unix", lambda: "ESC")
+    monkeypatch.setattr("wireshark_mcp.installer._tui._read_key_windows", lambda: "ESC")
+    assert _interactive_select_clients(configs, action="update") == []
+    assert "Select MCP clients to update wireshark-mcp in:" in capsys.readouterr().out
 
 
 def test_running_venv_interpreter_wins_over_stale_env_and_base_stdlib(tmp_path, monkeypatch):

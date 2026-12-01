@@ -49,16 +49,42 @@ class TestPythonEnvDetection:
         assert _get_python_executable() == str(python_path)
 
     def test_collect_python_env_empty(self, monkeypatch):
-        for var in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
+        for var in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "PYTHONUSERBASE", "PYTHONPLATLIBDIR"):
             monkeypatch.delenv(var, raising=False)
         env = _collect_python_env()
-        # Might still have some vars from the test env, just check type
+        # Might still have safe flags from the test env, just check type
         assert isinstance(env, dict)
 
-    def test_collect_python_env_forwards_virtual_env(self, monkeypatch):
-        monkeypatch.setenv("VIRTUAL_ENV", "/some/venv")
+    def test_collect_python_env_forwards_matching_virtual_env(self, tmp_path, monkeypatch):
+        venv_dir = tmp_path / "venv"
+        venv_dir.mkdir()
+        monkeypatch.setattr("wireshark_mcp.installer._detection.sys.prefix", str(venv_dir))
+        monkeypatch.setattr("wireshark_mcp.installer._detection.sys.base_prefix", "/base")
+        monkeypatch.setattr("wireshark_mcp.installer._detection.sys.executable", str(venv_dir / "bin" / "python3"))
+        (venv_dir / "bin").mkdir()
+        (venv_dir / "bin" / "python3").write_text("", encoding="utf-8")
+        monkeypatch.setenv("VIRTUAL_ENV", str(venv_dir))
         env = _collect_python_env()
-        assert env.get("VIRTUAL_ENV") == "/some/venv"
+        assert env.get("VIRTUAL_ENV") == str(venv_dir)
+
+    def test_collect_python_env_isolates_foreign_shell_vars_in_venv(self, tmp_path, monkeypatch):
+        actual_venv = tmp_path / "actual-venv"
+        (actual_venv / "bin").mkdir(parents=True)
+        exe = actual_venv / "bin" / "python3"
+        exe.write_text("", encoding="utf-8")
+        monkeypatch.setattr("wireshark_mcp.installer._detection.sys.prefix", str(actual_venv))
+        monkeypatch.setattr("wireshark_mcp.installer._detection.sys.base_prefix", "/base")
+        monkeypatch.setattr("wireshark_mcp.installer._detection.sys.executable", str(exe))
+        monkeypatch.setenv("VIRTUAL_ENV", "/foreign/venv")
+        monkeypatch.setenv("PYTHONHOME", "/foreign/pyhome")
+        monkeypatch.setenv("PYTHONPATH", "/foreign/pythonpath")
+        monkeypatch.setenv("PYTHONUSERBASE", "/foreign/userbase")
+
+        env = _collect_python_env()
+        assert "VIRTUAL_ENV" not in env
+        assert "PYTHONHOME" not in env
+        assert "PYTHONPATH" not in env
+        assert "PYTHONUSERBASE" not in env
 
 
 class TestGenerateMcpConfig:
@@ -357,6 +383,15 @@ class TestClientSelection:
             else:
                 raise AssertionError("Expected ValueError for unknown client")
 
+    def test_claude_desktop_alias_matches_platforms_with_claude_only(self, monkeypatch):
+        for plat in ("darwin", "win32"):
+            monkeypatch.setattr("wireshark_mcp.installer._clients.sys.platform", plat)
+            assert list(get_client_configs(["claude-desktop"])) == ["Claude"]
+
+        monkeypatch.setattr("wireshark_mcp.installer._clients.sys.platform", "linux")
+        with pytest.raises(ValueError, match="Unknown client"):
+            get_client_configs(["claude-desktop"])
+
 
 class TestMachineReadableOutput:
     def test_print_client_targets_supports_json(self, tmp_path, capsys):
@@ -439,6 +474,7 @@ class TestPlatformConfigs:
     def test_mac_client_configs_use_application_support(self, monkeypatch):
         monkeypatch.setattr("wireshark_mcp.installer._clients.sys.platform", "darwin")
         monkeypatch.setattr("wireshark_mcp.installer._clients.os.path.expanduser", lambda _: "/Users/tester")
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
 
         configs = _get_client_configs()
 
@@ -447,13 +483,16 @@ class TestPlatformConfigs:
             "claude_desktop_config.json",
         )
         assert configs["Zed"] == (
-            "/Users/tester/Library/Application Support/Zed",
+            "/Users/tester/.config/zed",
             "settings.json",
         )
         assert configs["VS Code"] == (
             "/Users/tester/Library/Application Support/Code/User",
             "settings.json",
         )
+
+        monkeypatch.setenv("XDG_CONFIG_HOME", "/tmp/mac-xdg")
+        assert _get_client_configs()["Zed"] == ("/tmp/mac-xdg/zed", "settings.json")
 
     def test_linux_client_configs_use_xdg(self, monkeypatch):
         monkeypatch.setattr("wireshark_mcp.installer._clients.sys.platform", "linux")
@@ -468,6 +507,7 @@ class TestPlatformConfigs:
     def test_windows_client_configs_include_supported_paths(self, monkeypatch):
         monkeypatch.setattr("wireshark_mcp.installer._clients.sys.platform", "win32")
         monkeypatch.setenv("APPDATA", r"C:\Users\tester\AppData\Roaming")
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
         monkeypatch.setattr("wireshark_mcp.installer._clients.os.path.expanduser", lambda _: r"C:\Users\tester")
 
         configs = _get_client_configs()
@@ -477,10 +517,14 @@ class TestPlatformConfigs:
             "claude_desktop_config.json",
         )
         assert configs["Codex"] == (r"C:\Users\tester\.codex", "config.toml")
+        assert configs["OpenCode"] == (r"C:\Users\tester\.config\opencode", "opencode.json")
         assert configs["VS Code"] == (
             r"C:\Users\tester\AppData\Roaming\Code\User",
             "settings.json",
         )
+
+        monkeypatch.setenv("XDG_CONFIG_HOME", r"D:\xdg-config")
+        assert _get_client_configs()["OpenCode"] == (r"D:\xdg-config\opencode", "opencode.json")
 
     def test_iter_wireshark_search_dirs_for_macos(self, monkeypatch):
         monkeypatch.setattr("wireshark_mcp.installer._detection.sys.platform", "darwin")
@@ -505,3 +549,67 @@ class TestPlatformConfigs:
         assert r"C:\Program Files\Wireshark" in search_dirs
         assert r"C:\Program Files (x86)\Wireshark" in search_dirs
         assert r"C:\Users\tester\AppData\Local\Programs\Wireshark" in search_dirs
+
+    def test_iter_wireshark_search_dirs_for_windows_without_programfiles_env(self, monkeypatch):
+        monkeypatch.setattr("wireshark_mcp.installer._detection.sys.platform", "win32")
+        monkeypatch.setattr("wireshark_mcp.installer._detection.os.path.expanduser", lambda _: r"C:\Users\tester")
+        monkeypatch.delenv("PROGRAMFILES", raising=False)
+        monkeypatch.delenv("PROGRAMFILES(X86)", raising=False)
+        monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\tester\AppData\Local")
+
+        search_dirs = _iter_wireshark_search_dirs()
+
+        assert r"C:\Program Files\Wireshark" in search_dirs
+        assert r"C:\Program Files (x86)\Wireshark" in search_dirs
+        assert r"C:\Users\tester\AppData\Local\Programs\Wireshark" in search_dirs
+
+    def test_iter_wireshark_search_dirs_for_linux(self, monkeypatch):
+        monkeypatch.setattr("wireshark_mcp.installer._detection.sys.platform", "linux")
+        monkeypatch.setattr("wireshark_mcp.installer._detection.os.path.expanduser", lambda _: "/home/tester")
+
+        search_dirs = _iter_wireshark_search_dirs()
+
+        assert "/usr/bin" in search_dirs
+        assert "/home/tester/.local/bin" in search_dirs
+        assert "/home/tester/.linuxbrew/bin" in search_dirs
+        assert "/opt/homebrew/bin" not in search_dirs
+        assert all("flatpak" not in entry for entry in search_dirs)
+
+    def test_find_wireshark_tool_path_skips_non_executable_files(self, tmp_path, monkeypatch):
+        from wireshark_mcp.installer._detection import _find_wireshark_tool_path
+
+        monkeypatch.setattr("wireshark_mcp.installer._detection.sys.platform", "linux")
+        bad_tshark = tmp_path / "tshark"
+        bad_tshark.write_text("#!/bin/sh\n", encoding="utf-8")
+        bad_tshark.chmod(0)
+
+        monkeypatch.setenv("WIRESHARK_MCP_TSHARK_PATH", str(bad_tshark))
+        monkeypatch.setenv("PATH", "")
+        assert _find_wireshark_tool_path("tshark") != str(bad_tshark)
+
+    def test_doctor_warns_on_non_executable_env_override_and_notes_extcap(self, tmp_path, monkeypatch, capsys):
+        bad_dumpcap = tmp_path / "dumpcap"
+        bad_dumpcap.write_text("#!/bin/sh\n", encoding="utf-8")
+        bad_dumpcap.chmod(0)
+        monkeypatch.setattr("wireshark_mcp.toolchain.sys.platform", "linux")
+        monkeypatch.setenv("WIRESHARK_MCP_DUMPCAP_PATH", str(bad_dumpcap))
+        monkeypatch.delenv("WIRESHARK_MCP_CAPTURE_BACKEND", raising=False)
+
+        fake_tools = {
+            "WIRESHARK_MCP_TSHARK_PATH": "/opt/tools/tshark",
+            "WIRESHARK_MCP_CAPINFOS_PATH": None,
+            "WIRESHARK_MCP_MERGECAP_PATH": None,
+            "WIRESHARK_MCP_EDITCAP_PATH": None,
+            "WIRESHARK_MCP_DUMPCAP_PATH": "/opt/tools/dumpcap",
+            "WIRESHARK_MCP_TEXT2PCAP_PATH": None,
+        }
+        with (
+            patch("wireshark_mcp.installer._clients._get_client_configs", return_value={}),
+            patch("wireshark_mcp.installer._doctor._detect_wireshark_tool_paths", return_value=fake_tools),
+        ):
+            print_install_doctor(output_format="text")
+
+        output = capsys.readouterr().out
+        assert "WIRESHARK_MCP_DUMPCAP_PATH" in output
+        assert "Preferred capture backend : dumpcap" in output
+        assert "WIRESHARK_MCP_CAPTURE_BACKEND=tshark" in output

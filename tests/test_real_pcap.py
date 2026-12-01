@@ -1,5 +1,7 @@
 """End-to-end regression tests running against real tshark with deterministic pcap fixtures."""
 
+import json
+import shlex
 import shutil
 from pathlib import Path
 
@@ -7,8 +9,11 @@ import pytest
 from conftest import call_tool_text
 from mcp.server import MCPServer
 
+from wireshark_mcp.tools.agents import _run_quick_analysis
 from wireshark_mcp.tools.bluetooth import make_ble_protocol_handlers
 from wireshark_mcp.tools.envelope import parse_tool_result
+from wireshark_mcp.tools.extract import make_extract_tools
+from wireshark_mcp.tools.protocol import make_protocol_tools
 from wireshark_mcp.tools.security import make_security_tools
 from wireshark_mcp.tools.stats import register_stats_tools
 from wireshark_mcp.tools.threat import make_threat_tools
@@ -441,3 +446,76 @@ async def test_real_pcap_ble_interleaved_connections_and_handle_reuse(tmp_path: 
     assert sessions[1]["disconnect"] is None
     assert sessions[2]["disconnect"] is None
     assert sessions[2]["parameter_updates"] == []
+
+
+def _page_lines(payload: dict) -> list[str]:
+    text = payload["data"]
+    assert isinstance(text, str)
+    return text.split("\n\n[", 1)[0].splitlines()
+
+
+@pytest.mark.asyncio
+async def test_dns_query_pages_follow_the_advertised_offset(pcap_fixtures: dict[str, str]) -> None:
+    """A page footer's `Next: offset` must select the following lines, not the first page again."""
+    tool = dict(make_extract_tools(TSharkClient()))["wireshark_extract_dns_queries"]
+    full = parse_tool_result(await tool(pcap_fixtures["dns_tunnel"], limit=1000))
+    lines = _page_lines(full)
+    assert len(lines) > 8
+
+    first = parse_tool_result(await tool(pcap_fixtures["dns_tunnel"], limit=4, offset=0))
+    second = parse_tool_result(await tool(pcap_fixtures["dns_tunnel"], limit=4, offset=4))
+
+    assert "Next: offset=4" in first["data"]
+    assert _page_lines(first) == lines[0:4]
+    assert _page_lines(second) == lines[4:8]
+    assert _page_lines(first) != _page_lines(second)
+
+
+def _one_tcp_segment(path: Path, payload_len: int) -> None:
+    from fixtures.generate_pcaps import make_ethernet_frame, make_pcap_header, make_pcap_packet, make_tcp_packet
+
+    frame = make_ethernet_frame(
+        make_tcp_packet(
+            "172.16.0.1",
+            "172.16.0.50",
+            39002,
+            443,
+            0x18,
+            payload=b"A" * payload_len,
+            seq=1,
+            ack=1,
+        )
+    )
+    path.write_bytes(make_pcap_header() + make_pcap_packet(frame, sec=1))
+
+
+@pytest.mark.asyncio
+async def test_oversized_tcp_segment_is_visible_to_quick_analysis(tmp_path: Path) -> None:
+    """600 bytes exceeds IPv4's no-SYN MSS of 536; 100 bytes does not. Both are real tshark reads."""
+    oversized = tmp_path / "over-mss.pcap"
+    small = tmp_path / "under-mss.pcap"
+    _one_tcp_segment(oversized, 600)
+    _one_tcp_segment(small, 100)
+    client = TSharkClient()
+
+    over = json.loads(await _run_quick_analysis(client, str(oversized)))
+    under = json.loads(await _run_quick_analysis(client, str(small)))
+
+    assert over["success"] is True
+    assert "No notable anomalies" not in over["data"]["report"]
+    assert over["data"]["findings"][0]["evidence"][0]["filter"] == "tcp.options.mss.exceeded"
+    assert "536" in over["data"]["findings"][0]["next_steps"][0]
+    assert "exceeds MSS" not in under["data"]["report"]
+
+    health = json.loads(await dict(make_protocol_tools(client))["wireshark_analyze_tcp_health"](str(oversized)))
+    assert health["success"] is True
+    assert "(none)" in health["data"]
+    assert "ip.src" not in health["data"]
+    assert "Mid-stream / No-SYN Streams: 1/1" in health["data"]
+    assert "Unidirectional Streams" in health["data"]
+    assert "Segments Exceeding Flow MSS: 1 packets" in health["data"]
+    assert "max tcp.len=600B" in health["data"]
+    assert over["data"]["findings"][0]["reproduce"] == [
+        f"tshark -n -r {shlex.quote(str(oversized))} -Y 'tcp.len > 536'"
+    ]
+    assert over["data"]["findings"][0]["details"]["count"] == 1

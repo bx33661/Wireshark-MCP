@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from ..tshark.client import TSharkClient
-from .envelope import normalize_tool_result, parse_tool_result, success_response
-from .formatting import CRIT, INFO, OK, WARN
+from .envelope import envelope_response, normalize_tool_result, parse_tool_result
+from .formatting import CRIT, INFO, OK, WARN, split_paginated_body, tsv_body_and_rows
 
 logger = logging.getLogger("wireshark_mcp")
 
@@ -52,7 +52,7 @@ def make_forensics_tools(client: TSharkClient) -> list[tuple[str, Any]]:
     """Build forensics tools."""
 
     async def wireshark_extract_fingerprints(pcap_file: str, limit: int = 100) -> str:
-        """[Forensics] Extract JA3/JA3S TLS fingerprints and optionally match local user-maintained lists. Treat matches as leads."""
+        """[Forensics] Extract JA3/JA3S TLS fingerprints and match local user lists (treat matches as leads)."""
         # JA3 is computed from the Client Hello and JA3S from the Server Hello, so the
         # two need separate passes: filtering to type == 1 leaves the ja3s column empty
         # in every row, which is what this tool used to do while advertising both.
@@ -90,13 +90,18 @@ def make_forensics_tools(client: TSharkClient) -> list[tuple[str, Any]]:
         if db:
             matches = []
             raw_data = wrapped.get("data", "")
-            if isinstance(raw_data, str):
-                for line in raw_data.splitlines():
-                    # Compare the JA3 column, not the whole row: a substring test against
-                    # the line also fires when the hash appears in SNI or an address.
-                    columns = [col.strip().strip('"') for col in line.split("\t")]
+            if isinstance(raw_data, str) and raw_data.strip():
+                _, rows = tsv_body_and_rows(raw_data, header_hints=("ip.src", "tls.handshake.ja3"))
+                for columns in rows:
+                    if len(columns) < 4:
+                        continue
+                    # Compare specifically the JA3 column (index 3), not the whole row or header.
+                    ja3_value = columns[3].lower()
+                    if not ja3_value:
+                        continue
                     for fp in db:
-                        if fp.get("ja3") and fp["ja3"] in columns:
+                        target_ja3 = (fp.get("ja3") or "").strip().lower()
+                        if target_ja3 and target_ja3 == ja3_value:
                             matches.append(
                                 f"{CRIT} MATCH: {fp['ja3']} -> "
                                 f"{fp.get('label', 'unlabelled')} ({fp.get('category', 'uncategorised')})"
@@ -107,10 +112,13 @@ def make_forensics_tools(client: TSharkClient) -> list[tuple[str, Any]]:
             else:
                 output_parts.append(f"\n{OK} No matches in your fingerprint list ({len(db)} entries)")
 
-        return success_response("\n".join(output_parts))
+        truncated = wrapped.get("truncated") is True or (
+            bool(server_wrapped.get("success")) and server_wrapped.get("truncated") is True
+        )
+        return envelope_response("\n".join(output_parts), truncated=truncated or None)
 
     async def wireshark_scan_file_signatures(pcap_file: str) -> str:
-        """[Forensics] Count packets containing common file signatures. Hits require object extraction and verification."""
+        """[Forensics] Count packets with common file magic bytes (verify hits via object export)."""
         MAGIC_BYTES = {
             "PE/EXE": "4d5a",
             "ELF": "7f454c46",
@@ -122,30 +130,49 @@ def make_forensics_tools(client: TSharkClient) -> list[tuple[str, Any]]:
             "JPEG": "ffd8ff",
         }
 
-        async def _search(file_type: str, magic_hex: str) -> tuple[str, int]:
+        async def _search(file_type: str, magic_hex: str) -> tuple[str, int, bool, bool]:
             result = await client.search_packet_contents(pcap_file, magic_hex, search_type="hex", limit=50)
             wrapped = parse_tool_result(result)
             if not wrapped["success"]:
-                return file_type, 0
+                return file_type, 0, True, False
             data = wrapped.get("data", "")
+            is_trunc = wrapped.get("truncated") is True
             if not isinstance(data, str):
-                return file_type, 0
-            # Packet-list output is a header row plus one row per match; count real matches only.
-            rows = [ln for ln in data.splitlines() if ln.strip()]
-            return file_type, max(0, len(rows) - 1)
+                return file_type, 0, False, is_trunc
+            body, _, _ = split_paginated_body(data)
+            rows = [ln for ln in body.splitlines() if ln.strip()]
+            return file_type, max(0, len(rows) - 1), False, is_trunc
 
         tasks = [_search(ft, mh) for ft, mh in MAGIC_BYTES.items()]
         results = await asyncio.gather(*tasks)
 
-        found = [(ft, hits) for ft, hits in results if hits > 0]
+        found = [(ft, hits, is_trunc) for ft, hits, _, is_trunc in results if hits > 0]
+        failed = [ft for ft, _, did_fail, _ in results if did_fail]
+        any_truncated = any(is_trunc for _, _, _, is_trunc in results)
+        warnings: list[str] = []
+        if failed:
+            warnings.append(f"Signature search failed for: {', '.join(failed)}")
+        if any_truncated:
+            warnings.append("One or more file signature searches hit the 50-packet limit.")
 
         if found:
             output_parts = [f"{WARN} Embedded files detected in traffic:"]
-            for ft, hits in found:
-                output_parts.append(f"  {WARN} {ft}: {hits} packet(s)")
-            return success_response("\n".join(output_parts))
+            for ft, hits, is_trunc in found:
+                suffix = "+" if is_trunc else ""
+                output_parts.append(f"  {WARN} {ft}: {hits}{suffix} packet(s)")
+            return envelope_response(
+                "\n".join(output_parts),
+                coverage={"status": "partial" if (failed or any_truncated) else "complete"},
+                truncated=any_truncated or None,
+                warnings=warnings or None,
+            )
 
-        return success_response(f"{OK} No embedded files detected via magic byte scan")
+        return envelope_response(
+            f"{OK} No embedded files detected via magic byte scan",
+            coverage={"status": "partial" if (failed or any_truncated) else "complete"},
+            truncated=any_truncated or None,
+            warnings=warnings or None,
+        )
 
     return [
         ("wireshark_extract_fingerprints", wireshark_extract_fingerprints),

@@ -4,7 +4,7 @@
 
 `wireshark_aggregate` 平时每问一次就要用 tshark 把整个抓包重新解析一遍。1 GB 抓包每次调用接近一分钟，改一个参数又要付一次全价。抓包索引把解析成本只付一次：一次 tshark 解析把每个包的常用字段写进本地 DuckDB 文件，之后的统计直接读这个文件。
 
-索引是可选扩展，不装就一切照旧。
+索引是可选扩展，不装就一切照旧。**何时建索引：** 小抓包（约 `< 20 MB` / `< 50,000` 帧）若全包聚合少于约 4 次，不必先调 `wireshark_index`——直接调用 1–3 次 `wireshark_aggregate` 总耗时更短；面对大抓包、多抓包对比（`timeline` / `diff` / SQL），或同一文件需要 4 次以上全包聚合时再建索引。
 
 ```bash
 pip install 'wireshark-mcp[index]'

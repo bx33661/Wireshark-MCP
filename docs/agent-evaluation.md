@@ -126,4 +126,4 @@ Limits of this collector, to state next to any published result:
 - Observations are derived by rules: a value fact counts as observed when a completed call's output shows that value, and each judgment fact has one scenario-specific rule. Input paths are masked first so a file name cannot count as evidence. Review disagreements by hand.
 - Isolation depends on the Agent client's permissions; the collector cannot stop an Agent that is allowed to read `.collector/`.
 
-Engineering-run status: the collector and its end-to-end tests exist; the complete 180-cell model experiment has not been run.
+Engineering-run status: the collector, end-to-end tests, and two published 180-cell Haiku runs ([Agent evaluation results](agent-evaluation-results.md)) are available.

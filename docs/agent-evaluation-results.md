@@ -2,7 +2,7 @@
 
 This page publishes the first complete runs of the [Agent evaluation matrix](agent-evaluation.md): 20 scenarios × 3 analysis paths × 3 trials, collected twice with `claude-haiku-5-5`. It measures how often an Agent answers a packet-analysis question correctly, with evidence the collector actually saw, and how much it spends doing so.
 
-**Short version:** MCP with the `wireshark-mcp` skill passed 87 of 120 cells (73%), MCP without the skill 78 (65%), and native tshark with the CLI skill 68 (57%). The order was the same in both runs. The skill's gain is almost entirely in security scenarios. The CLI path used the fewest tokens.
+**Short version:** MCP with the `wireshark-traffic-analysis` skill passed 87 of 120 cells (73%), MCP without the skill 78 (65%), and native tshark with the CLI skill 68 (57%). The order was the same in both runs. The skill's gain is almost entirely in security scenarios. The CLI path used the fewest tokens.
 
 These are results for one small model. They are not a general claim about every model or client.
 
@@ -12,7 +12,7 @@ These are results for one small model. They are not a general claim about every 
 |---|---|
 | Model | `claude-haiku-5-5`, Claude Code `-p`, default reasoning effort |
 | Isolation | one fresh process per cell; no user settings, hooks, other MCP servers or skills (`--setting-sources "" --strict-mcp-config --disable-slash-commands --no-session-persistence`) |
-| Paths | `without-skill`: MCP `full` profile. `with-skill`: MCP `full` profile plus read access to the copied `wireshark-mcp` skill. `tshark-cli`: only `tshark` and `capinfos`, plus the `tshark-cli-analysis` skill |
+| Paths | `without-skill`: MCP `full` profile. `with-skill`: MCP `full` profile plus read access to the copied `wireshark-traffic-analysis` skill. `tshark-cli`: only `tshark` and `capinfos`, plus the `tshark-cli-analysis` skill |
 | Engine | TShark 4.2.2 on Linux x86_64 |
 | Budget | 900 s per cell, Claude Code default turn limit |
 | Collector | [`scripts/agent_eval_harness.py`](../scripts/agent_eval_harness.py); every query runs through the collector, so traces are not written by the Agent |

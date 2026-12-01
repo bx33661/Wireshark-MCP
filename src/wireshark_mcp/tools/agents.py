@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import re
+import shlex
 from typing import Any
 
 from mcp.server import MCPServer
@@ -9,7 +11,7 @@ from mcp.server import MCPServer
 from ..tshark.client import TSharkClient
 from .envelope import envelope_response, parse_tool_result
 from .findings import Finding, FindingEvidence, Severity, finalize_findings, render_findings_markdown
-from .formatting import OK, WARN, section, smart_truncate
+from .formatting import OK, WARN, section, smart_truncate, split_paginated_body, tsv_body_and_rows
 
 logger = logging.getLogger("wireshark_mcp")
 
@@ -24,7 +26,54 @@ EXPERT_SIGNALS: dict[str, tuple[Severity, str]] = {
     "Retransmission": ("info", "tcp.analysis.retransmission"),
     "Duplicate ACK": ("info", "tcp.analysis.duplicate_ack"),
     "Zero window": ("info", "tcp.analysis.zero_window"),
+    # Wireshark adds this note with a null tree item, so the display filter
+    # `tcp.options.mss.exceeded` counts in `-z expert` and matches no frames.
+    "exceeds MSS": ("info", "tcp.options.mss.exceeded"),
 }
+
+# Follow-up text for signals whose display filter does not select the frames.
+EXPERT_FOLLOWUP: dict[str, str] = {
+    "exceeds MSS": (
+        "Wireshark attaches this note with a null tree item, so "
+        "tcp.options.mss.exceeded matches no frames. Compare tcp.len with the "
+        "flow MSS; with no SYN, that default is 536 for IPv4 and 1220 for IPv6."
+    ),
+}
+
+_EXPERT_SECTION_SEVERITY: dict[str, tuple[str, Severity]] = {
+    "Errors": ("Error", "medium"),
+    "Warnings": ("Warning", "low"),
+    "Notes": ("Note", "info"),
+    "Chats": ("Chat", "info"),
+}
+
+
+def _parse_expert_entries(expert_text: str) -> list[dict[str, Any]]:
+    """Parse ``tshark -z expert`` tables into structured entries preserving frequency."""
+    entries: list[dict[str, Any]] = []
+    current_label = "Note"
+    current_severity: Severity = "info"
+    for raw in expert_text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("=", "Frequency ")):
+            continue
+        sec_match = re.match(r"^(Errors|Warnings|Notes|Chats)\s*\(\d+\)", stripped)
+        if sec_match:
+            current_label, current_severity = _EXPERT_SECTION_SEVERITY[sec_match.group(1)]
+            continue
+        row_match = re.match(r"^\s*(\d+)\s+(\S+)\s+(\S+)\s+(.+?)\s*$", raw)
+        if row_match:
+            entries.append(
+                {
+                    "count": int(row_match.group(1)),
+                    "group": row_match.group(2),
+                    "protocol": row_match.group(3),
+                    "summary": row_match.group(4),
+                    "level": current_label,
+                    "severity": current_severity,
+                }
+            )
+    return entries
 
 
 def _extract_data(result: str) -> str | None:
@@ -32,8 +81,15 @@ def _extract_data(result: str) -> str | None:
     if wrapped["success"]:
         data = wrapped.get("data", "")
         if isinstance(data, str) and len(data.strip()) > 10:
-            return data
+            body, _, _ = split_paginated_body(data)
+            return body
     return None
+
+
+def _is_truncated(result: str) -> bool:
+    if not result:
+        return False
+    return parse_tool_result(result).get("truncated") is True
 
 
 async def _safe_run(coro: Any, default: str | None = None) -> str | None:
@@ -115,16 +171,18 @@ async def _run_quick_analysis(client: TSharkClient, pcap_file: str) -> str:
     http_hosts_data = _extract_data(http_hosts_raw) if http_hosts_raw else None
     http_hosts: dict[str, int] = {}
     if http_hosts_data:
-        for line in http_hosts_data.splitlines()[1:]:
-            host = line.strip().strip('"')
+        _, rows = tsv_body_and_rows(http_hosts_data, header_hints=("http.host",))
+        for cells in rows:
+            host = cells[0] if cells else ""
             if host:
                 http_hosts[host] = http_hosts.get(host, 0) + 1
 
     dns_data = _extract_data(dns_raw) if dns_raw else None
     dns_domains: dict[str, int] = {}
     if dns_data:
-        for line in dns_data.splitlines()[1:]:
-            domain = line.strip().strip('"')
+        _, rows = tsv_body_and_rows(dns_data, header_hints=("dns.qry.name",))
+        for cells in rows:
+            domain = cells[0] if cells else ""
             if domain:
                 dns_domains[domain] = dns_domains.get(domain, 0) + 1
 
@@ -145,29 +203,80 @@ async def _run_quick_analysis(client: TSharkClient, pcap_file: str) -> str:
     report.append(f"\n{section('6. Anomalies')}")
     findings: list[Finding] = []
     if expert_data:
+        expert_entries = _parse_expert_entries(expert_data)
+        matched_entries: set[int] = set()
         for keyword, (severity, display_filter) in EXPERT_SIGNALS.items():
             if keyword in expert_data:
-                findings.append(
-                    Finding(
-                        observation=f"tshark expert info reports {keyword} events.",
-                        severity=severity,
-                        confidence="confirmed",
-                        category="expert_info",
-                        evidence=[FindingEvidence(filter=display_filter, description=f"Expert info: {keyword}")],
-                        next_steps=[
-                            f"Count and locate them with wireshark_aggregate(display_filter='{display_filter}')."
-                        ],
-                    )
+                matched_count = 0
+                for idx, entry in enumerate(expert_entries):
+                    if keyword in entry["summary"]:
+                        matched_count += entry["count"]
+                        matched_entries.add(idx)
+                follow = EXPERT_FOLLOWUP.get(
+                    keyword,
+                    f"Count and locate them with wireshark_aggregate(display_filter='{display_filter}').",
                 )
+                item: Finding = {
+                    "observation": f"tshark expert info reports {keyword} events.",
+                    "severity": severity,
+                    "confidence": "confirmed",
+                    "category": "expert_info",
+                    "evidence": [FindingEvidence(filter=display_filter, description=f"Expert info: {keyword}")],
+                    "next_steps": [follow],
+                }
+                if matched_count > 0:
+                    item["details"] = {"count": matched_count}
+                if keyword == "exceeds MSS":
+                    item["reproduce"] = [f"tshark -n -r {shlex.quote(pcap_file)} -Y 'tcp.len > 536'"]
+                findings.append(item)
+
+        for idx, entry in enumerate(expert_entries):
+            if idx in matched_entries or entry["level"] not in {"Error", "Warning"}:
+                continue
+            findings.append(
+                Finding(
+                    observation=f"tshark expert {entry['level'].lower()} ({entry['protocol']}): {entry['summary']} ({entry['count']}x).",
+                    severity=entry["severity"],
+                    confidence="confirmed",
+                    category="expert_info",
+                    evidence=[
+                        FindingEvidence(
+                            protocol=entry["protocol"],
+                            description=f"Expert {entry['level']} ({entry['group']}): {entry['summary']}",
+                            value=str(entry["count"]),
+                        )
+                    ],
+                    details={"count": entry["count"], "group": entry["group"]},
+                    reproduce=[],
+                )
+            )
+
         finalize_findings("wireshark_quick_analysis", pcap_file, findings)
+        if expert_entries:
+            report.append("Expert Info (-z expert, already collected):")
+            for entry in sorted(expert_entries, key=lambda e: e["count"], reverse=True)[:8]:
+                report.append(
+                    f"  - [{entry['level']}] {entry['protocol']}/{entry['group']} x{entry['count']}: {entry['summary']}"
+                )
         report.append(render_findings_markdown(findings) if findings else f"{OK} No notable anomalies")
     else:
         report.append("No expert info available")
 
     output = "\n".join(report)
+    any_truncated = (
+        len(output) > MAX_TOTAL_CHARS
+        or _is_truncated(phs_raw or "")
+        or _is_truncated(endpoints_raw or "")
+        or _is_truncated(conv_raw or "")
+        or _is_truncated(http_hosts_raw or "")
+        or _is_truncated(dns_raw or "")
+        or _is_truncated(expert_raw or "")
+    )
     return envelope_response(
         data={"report": smart_truncate(output, MAX_TOTAL_CHARS), "findings": findings},
         scope={"pcap_file": pcap_file},
+        coverage={"status": "partial" if any_truncated else "complete"},
+        truncated=any_truncated or None,
     )
 
 

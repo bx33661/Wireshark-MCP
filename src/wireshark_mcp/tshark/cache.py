@@ -39,14 +39,26 @@ class ResultCache:
     def _make_key(self, pcap_file: str, cmd: list[str]) -> tuple[str, str] | None:
         """Build a cache key and resolved path from file identity and command args."""
         try:
-            path = Path(pcap_file).resolve()
+            path = Path(pcap_file).expanduser().resolve()
             if not path.exists():
                 return None
             stat = path.stat()
-            identity = f"{path}:{stat.st_mtime_ns}:{stat.st_size}"
+            identity_parts = [f"{path}:{stat.st_mtime_ns}:{stat.st_size}"]
         except OSError:
             return None
 
+        for arg in cmd:
+            if "keylog_file:" in arg:
+                _, _, keylog_raw = arg.partition(":")
+                if keylog_raw:
+                    try:
+                        keylog_path = Path(keylog_raw).expanduser().resolve()
+                        kstat = keylog_path.stat()
+                        identity_parts.append(f"keylog:{keylog_path}:{kstat.st_mtime_ns}:{kstat.st_size}")
+                    except OSError:
+                        identity_parts.append(f"keylog:{keylog_raw}:missing")
+
+        identity = "\x01".join(identity_parts)
         cmd_str = "\x00".join(cmd)
         raw = f"{identity}\x01{cmd_str}"
         return hashlib.sha256(raw.encode()).hexdigest()[:32], str(path)
@@ -66,7 +78,7 @@ class ResultCache:
 
         result, timestamp = entry
         if time.time() - timestamp > self._ttl:
-            self._evict(key, len(result))
+            self._evict(key, len(result.encode("utf-8", errors="replace")))
             self._misses += 1
             return None
 
@@ -104,7 +116,7 @@ class ResultCache:
     def invalidate_file(self, pcap_file: str) -> int:
         """Remove every cache entry for a single file. Returns the count removed."""
         try:
-            target = str(Path(pcap_file).resolve())
+            target = str(Path(pcap_file).expanduser().resolve())
         except OSError:
             return 0
 

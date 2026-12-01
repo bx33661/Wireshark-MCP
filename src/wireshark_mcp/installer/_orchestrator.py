@@ -26,15 +26,16 @@ def _install_report(
 ) -> dict[str, Any]:
     if uninstall and update:
         raise ValueError("Choose update or uninstall, not both")
+    action_name = "uninstall" if uninstall else "update" if update else "install"
     if selected_clients:
         configs = get_client_configs(selected_clients, scope=scope, project_dir=project_dir)
     else:
         all_configs = get_client_configs(scope=scope, project_dir=project_dir)
-        chosen = None if dry_run else _interactive_select_clients(all_configs)
+        chosen = None if dry_run else _interactive_select_clients(all_configs, action=action_name)
         configs = all_configs if chosen is None else {name: all_configs[name] for name in chosen}
     report = configure_clients(
         configs,
-        action="uninstall" if uninstall else "update" if update else "install",
+        action=action_name,
         scope=scope,
         project_dir=project_dir,
         dry_run=dry_run,
@@ -145,7 +146,11 @@ def run_install(
     action = enabled[0]
     if action in {"install", "update", "uninstall"}:
         try:
-            if not selected_clients and not dry_run and (not sys.stdin.isatty() or output_format == "json"):
+            if (
+                not selected_clients
+                and not dry_run
+                and (not sys.stdin.isatty() or not sys.stdout.isatty() or output_format == "json")
+            ):
                 raise ValueError(
                     "Select explicit --client NAME (repeatable), or --client all; use --dry-run to preview"
                 )
@@ -170,9 +175,17 @@ def run_install(
         _print_install_report(report, output_format)
         if report["summary"]["errors"]:
             raise SystemExit(1)
-    elif action == "config":
-        print_mcp_config(output_format=config_format)
-    elif action == "doctor":
-        print_install_doctor(selected_clients=selected_clients, output_format=output_format)
     else:
-        print_client_targets(selected_clients=selected_clients, output_format=output_format)
+        try:
+            if action == "config":
+                print_mcp_config(output_format=config_format)
+            elif action == "doctor":
+                print_install_doctor(selected_clients=selected_clients, output_format=output_format)
+            else:
+                print_client_targets(selected_clients=selected_clients, output_format=output_format)
+        except (OSError, ValueError) as exc:
+            if output_format == "json":
+                print(json.dumps({"action": action, "status": "failed", "error": str(exc)}))
+            else:
+                print(str(exc))
+            raise SystemExit(2) from exc

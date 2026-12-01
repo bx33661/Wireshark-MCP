@@ -21,9 +21,11 @@ read-only operating-system mounts for input captures and a separate writable mou
 for results. Symlinks and `..` components are resolved before the boundary check.
 
 The affected tools are live capture, object/YARA export, merge, filter-save,
-editcap operations, frame extraction, and text2pcap import. Select `--profile
-analysis` or `--profile core` to remove every file-creating tool from the advertised
-surface.
+editcap operations, frame extraction, case persistence, and text2pcap import.
+Select `--profile analysis` or `--profile core` to remove live capture and
+caller-directed capture/export file-writing tools from the advertised surface
+(`wireshark_case` remains available when `WIRESHARK_MCP_ALLOWED_DIRS` is set,
+and `wireshark_index` writes only the server's own index cache).
 
 ## HTTP and SSE
 

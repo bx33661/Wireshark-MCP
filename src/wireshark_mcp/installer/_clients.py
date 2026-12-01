@@ -9,13 +9,18 @@ from pathlib import Path
 
 from ._detection import _get_linux_config_home, _join_path
 
-_SPECIAL_JSON_STRUCTURES: dict[str, tuple[str, str]] = {
+_SPECIAL_JSON_STRUCTURES: dict[str, tuple[str, ...]] = {
     "VS Code": ("mcp", "servers"),
     "VS Code Insiders": ("mcp", "servers"),
-    "Zed": ("mcp", "servers"),
+    "Zed": ("context_servers",),
 }
 
 _OPENCODE_STYLE_CLIENTS: frozenset[str] = frozenset({"OpenCode"})
+_JSONC_CLIENTS: frozenset[str] = frozenset({"Zed", "VS Code", "VS Code Insiders", "OpenCode"})
+
+_CLIENT_ALIASES: dict[str, str] = {
+    "claudedesktop": "Claude",
+}
 
 
 def _get_client_configs() -> dict[str, tuple[str, str]]:
@@ -73,7 +78,13 @@ def _get_client_configs() -> dict[str, tuple[str, str]]:
             "LM Studio": (_join_path(home, ".lmstudio"), "mcp.json"),
             "Codex": (_join_path(home, ".codex"), "config.toml"),
             "Antigravity IDE": (_join_path(home, ".gemini", "antigravity"), "mcp_config.json"),
-            "Zed": (_join_path(home, "Library", "Application Support", "Zed"), "settings.json"),
+            "Zed": (
+                _join_path(
+                    os.environ.get("XDG_CONFIG_HOME") or _join_path(home, ".config"),
+                    "zed",
+                ),
+                "settings.json",
+            ),
             "Gemini CLI": (_join_path(home, ".gemini"), "settings.json"),
             "Warp": (_join_path(home, ".warp"), "mcp_config.json"),
             "Trae": (_join_path(home, ".trae"), "mcp_config.json"),
@@ -210,7 +221,14 @@ def _get_client_configs() -> dict[str, tuple[str, str]]:
             "Trae": (_join_path(appdata, "Trae", platform="win32"), "mcp_config.json"),
             "Copilot CLI": (_join_path(home, ".copilot", platform="win32"), "mcp-config.json"),
             "Amazon Q": (_join_path(home, ".aws", "amazonq", platform="win32"), "mcp_config.json"),
-            "OpenCode": (_join_path(appdata, "opencode", platform="win32"), "opencode.json"),
+            "OpenCode": (
+                _join_path(
+                    os.environ.get("XDG_CONFIG_HOME") or _join_path(home, ".config", platform="win32"),
+                    "opencode",
+                    platform="win32",
+                ),
+                "opencode.json",
+            ),
             "Void": (_join_path(appdata, "void", platform="win32"), "mcp_servers.json"),
             "Kiro": (_join_path(home, ".kiro", "settings", platform="win32"), "mcp.json"),
             "VS Code": (_join_path(appdata, "Code", "User", platform="win32"), "settings.json"),
@@ -220,6 +238,16 @@ def _get_client_configs() -> dict[str, tuple[str, str]]:
         configs = {}
 
     return configs
+
+
+def is_client_detected(name: str, config_dir: str, config_file: str) -> bool:
+    """Return True when a global MCP client installation is present on disk."""
+    config_path = os.path.join(config_dir, config_file)
+    if os.path.exists(config_path):
+        return True
+    if name == "Claude Code":
+        return os.path.isdir(os.path.join(config_dir, ".claude"))
+    return os.path.isdir(config_dir)
 
 
 def _normalize_client_key(name: str) -> str:
@@ -261,6 +289,10 @@ def get_client_configs(
             continue
 
         client_name = normalized_map.get(normalized)
+        if client_name is None:
+            alias_target = _CLIENT_ALIASES.get(normalized)
+            if alias_target is not None and alias_target in configs:
+                client_name = alias_target
         if client_name is None:
             unknown.append(raw_name)
             continue

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
+import re
 import shutil
 
 # Subprocess execution is restricted to resolved Wireshark binaries and never uses a shell.
@@ -17,10 +19,29 @@ from ..toolchain import (
     WIRESHARK_TOOL_ORDER,
     WIRESHARK_TOOL_PURPOSES,
     WIRESHARK_TOOL_REQUIREMENTS,
-    capture_backend_forced_to_tshark,
+    find_wireshark_tool_path,
+    is_executable_file,
+    select_capture_backend,
 )
 
 logger = logging.getLogger("wireshark_mcp")
+
+# Git builds print `TShark (Wireshark) 4.6.10 (Git commit eac916f07299).`.
+# The last token is the commit, not the release. Banner lines are matched so a
+# later library version (GLib 2.90.1) cannot win.
+_BANNER_RE = re.compile(r"\b(?:Wireshark|TShark|Capinfos|Mergecap|Editcap|Dumpcap|Text2pcap)\b", re.IGNORECASE)
+_VERSION_RE = re.compile(r"\b(\d+\.\d+(?:\.\d+)?)\b")
+
+
+def parse_suite_version(stdout: str) -> str:
+    """Return the release on a suite tool's `-v` banner, or ``unknown``."""
+    lines = stdout.splitlines() or [stdout]
+    banner_lines = [line for line in lines if _BANNER_RE.search(line)]
+    for line in banner_lines or lines:
+        match = _VERSION_RE.search(line)
+        if match:
+            return match.group(1)
+    return "unknown"
 
 
 class CapabilityMixin:
@@ -30,7 +51,7 @@ class CapabilityMixin:
     _TOOL_ENV_VARS: dict[str, str]
 
     def _resolve_tool_path(self, tool_name: str, preferred: str | None = None) -> str | None:
-        """Resolve a suite tool using env overrides, PATH, or the provided value."""
+        """Resolve a suite tool using env overrides, PATH, or standard install paths."""
         env_override = os.environ.get(self._TOOL_ENV_VARS[tool_name])
         if env_override:
             return env_override
@@ -38,24 +59,25 @@ class CapabilityMixin:
         if preferred and preferred != tool_name:
             return shutil.which(preferred) or preferred
 
-        return shutil.which(tool_name) or preferred
+        return find_wireshark_tool_path(tool_name) or preferred
 
     @staticmethod
     def _tool_is_available(tool_path: str | None) -> bool:
-        """Return True when a binary path or command is resolvable."""
+        """Return True when a binary path or command is executable."""
         if not tool_path:
             return False
-        return os.path.isfile(tool_path) or shutil.which(tool_path) is not None
+        if os.path.dirname(tool_path):
+            return is_executable_file(tool_path)
+        return is_executable_file(tool_path) or shutil.which(tool_path) is not None
 
     def _select_capture_backend(self) -> str:
         """Pick the best available capture backend without making optional tools mandatory."""
-        if capture_backend_forced_to_tshark():
-            return "tshark"
-        for tool_name in WIRESHARK_CAPTURE_BACKEND_ORDER:
-            tool_path = self._tool_paths.get(tool_name)
-            if self._tool_is_available(tool_path):
-                return tool_name
-        return "tshark"
+        return select_capture_backend(
+            {
+                tool_name: self._tool_is_available(self._tool_paths.get(tool_name))
+                for tool_name in WIRESHARK_CAPTURE_BACKEND_ORDER
+            }
+        )
 
     def _select_capture_backend_path(self) -> str:
         """Return the resolved executable for the preferred capture backend."""
@@ -129,17 +151,31 @@ class CapabilityMixin:
                 try:
                     stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
                 except asyncio.TimeoutError:
-                    proc.kill()
-                    await proc.wait()
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        await proc.wait()
                     return {"available": True, "version": "unknown"}
-                version_line = stdout.decode("utf-8").split("\n")[0]
-                version = version_line.split()[-1] if version_line else "unknown"
+                except asyncio.CancelledError:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        await proc.wait()
+                    raise
+                version = parse_suite_version(stdout.decode("utf-8", errors="replace"))
                 return {"available": True, "version": version}
             except Exception:
-                return {"available": True, "version": "unknown"}
+                return {"available": False}
+
+        from .client import _get_baseline_stderr_lines
 
         capabilities = self._capability_snapshot()
         for tool_name in WIRESHARK_TOOL_ORDER:
             capabilities[tool_name].update(await get_version(self._tool_paths.get(tool_name)))
+
+        tshark_path = self._tool_paths.get("tshark") or ""
+        baseline_warnings = sorted(_get_baseline_stderr_lines(tshark_path))
+        if baseline_warnings:
+            capabilities["_meta"]["environment_warnings"] = baseline_warnings
 
         return {"success": True, "data": capabilities}

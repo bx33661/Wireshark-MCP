@@ -118,20 +118,42 @@ class TestRecommendations:
         # Per-protocol analysis is one tool now, so the recommendation has to carry the
         # argument: the bare tool name would leave the caller guessing the enum value.
         assert 'wireshark_analyze_protocol(protocol="tls_handshakes")' in recommended
-        assert "wireshark_verify_ssl_decryption" in recommended
+        assert "wireshark_extract_fingerprints" in recommended
+        assert "wireshark_verify_ssl_decryption" not in recommended
 
-    def test_ip_recommends_security_tools(self, mock_client: MockTSharkClient) -> None:
-        recommended = self._registry(mock_client).recommended_tools_for_protocols({"ip"})
-        assert "wireshark_detect_port_scan" in recommended
-        assert "wireshark_detect_dos_attack" in recommended
-        assert "wireshark_geoip_enrich" in recommended
+    def test_generic_ip_and_tcp_do_not_auto_recommend_security_detectors(self, mock_client: MockTSharkClient) -> None:
+        recommended = self._registry(mock_client).recommended_tools_for_protocols({"ip", "tcp"})
+        assert "wireshark_detect_port_scan" not in recommended
+        assert "wireshark_detect_dos_attack" not in recommended
+        assert "wireshark_geoip_enrich" not in recommended
+        assert "wireshark_analyze_tcp_health" not in recommended
+
+    def test_optional_dependency_gating_hides_unavailable_tools(
+        self, mock_client: MockTSharkClient, monkeypatch
+    ) -> None:
+        from wireshark_mcp.tools.registry import PROTOCOL_TOOL_MAP, Recommendation
+
+        registry = self._registry(mock_client)
+        monkeypatch.setitem(
+            PROTOCOL_TOOL_MAP,
+            "http",
+            [*PROTOCOL_TOOL_MAP["http"], Recommendation("wireshark_geoip_enrich")],
+        )
+        monkeypatch.setattr("wireshark_mcp.tools.geoip.is_geoip_available", lambda: False)
+        monkeypatch.setattr("wireshark_mcp.tools.yara_scan.is_yara_available", lambda: False)
+        recommended = registry.recommended_tools_for_protocols({"http"})
+        assert "wireshark_geoip_enrich" not in recommended
+        assert "wireshark_yara_scan" not in recommended
+
+        monkeypatch.setattr("wireshark_mcp.tools.yara_scan.is_yara_available", lambda: True)
+        assert "wireshark_yara_scan" in registry.recommended_tools_for_protocols({"http"})
 
     def test_multiple_protocols(self, mock_client: MockTSharkClient) -> None:
         recommended = self._registry(mock_client).recommended_tools_for_protocols({"http", "dns", "tls", "ip"})
         assert "wireshark_extract_http_requests" in recommended
         assert "wireshark_extract_dns_queries" in recommended
         assert 'wireshark_analyze_protocol(protocol="tls_handshakes")' in recommended
-        assert "wireshark_detect_port_scan" in recommended
+        assert "wireshark_detect_port_scan" not in recommended
 
     def test_unknown_protocol_recommends_nothing(self, mock_client: MockTSharkClient) -> None:
         recommended = self._registry(mock_client).recommended_tools_for_protocols({"unknown_protocol"})
@@ -193,6 +215,46 @@ class TestOpenFileTool:
 
         assert result["success"] is True
         assert "Detailed file metadata unavailable" in result["data"]
+
+    def test_open_file_highlights_uncovered_leaf_protocols_without_checklist_detectors(
+        self, mock_client: MockTSharkClient, monkeypatch
+    ) -> None:
+        from mcp.server import MCPServer
+
+        from wireshark_mcp.tools.registry import parse_protocol_hierarchy_tree
+
+        phs = (
+            "eth                                      frames:500 bytes:50000\n"
+            "  ip                                     frames:500 bytes:43000\n"
+            "    udp                                  frames:480 bytes:40000\n"
+            "      doip                               frames:450 bytes:38000\n"
+            "        uds                              frames:300 bytes:24000\n"
+        )
+        tree = parse_protocol_hierarchy_tree(phs)
+        by_name = {node.name: node for node in tree}
+        assert by_name["uds"].is_leaf is True and by_name["ip"].is_leaf is False
+
+        async def fake_get_protocol_stats(_pcap_file: str) -> str:
+            return success_response(phs)
+
+        async def fake_get_file_info(_pcap_file: str) -> str:
+            return success_response("file name: hidden.pcapng\n")
+
+        monkeypatch.setattr("wireshark_mcp.tools.geoip.is_geoip_available", lambda: False)
+        mcp = MCPServer("test")
+        registry = ToolRegistry(mcp, mock_client)
+        registry.register()
+        mock_client.get_protocol_stats = fake_get_protocol_stats  # type: ignore[method-assign]
+        mock_client.get_file_info = fake_get_file_info  # type: ignore[method-assign]
+        register_open_file_tool(mcp, mock_client, registry)
+
+        result = json.loads(self._run_async(call_tool_text(mcp, "wireshark_open_file", {"pcap_file": "hidden.pcapng"})))
+        body = result["data"]
+        assert "Dominant Payload Protocols: doip" in body
+        assert "Uncovered Payload Protocols (doip, uds)" in body
+        assert 'wireshark_get_packet_details(layers="doip,uds")' in body
+        assert "wireshark_geoip_enrich" not in body
+        assert "Recommended Tools" not in body
 
     @staticmethod
     def _run_async(coro):

@@ -27,7 +27,7 @@ class SuiteOpsMixin(_ClientProtocol):
             return json.dumps(required)
 
         capinfos_path = self._get_checked_tool_path("capinfos")
-        return await self._run_command([capinfos_path, pcap_file])
+        return await self._run_command([capinfos_path, self._safe_cli_path(pcap_file)])
 
     async def merge_pcap_files(self, output_file: str, input_files: list[str]) -> str:
         """Mergecap: Merge multiple pcaps."""
@@ -45,7 +45,7 @@ class SuiteOpsMixin(_ClientProtocol):
             return json.dumps(output_validation)
 
         mergecap_path = self._get_checked_tool_path("mergecap")
-        cmd = [mergecap_path, "-w", output_file] + input_files
+        cmd = [mergecap_path, "-w", self._safe_cli_path(output_file)] + [self._safe_cli_path(f) for f in input_files]
         return await self._run_command(cmd)
 
     async def editcap_trim(
@@ -74,7 +74,7 @@ class SuiteOpsMixin(_ClientProtocol):
             cmd.extend(["-A", start_time])
         if stop_time:
             cmd.extend(["-B", stop_time])
-        cmd.extend([input_file, output_file])
+        cmd.extend([self._safe_cli_path(input_file), self._safe_cli_path(output_file)])
         return await self._run_command(cmd)
 
     async def editcap_split(
@@ -114,7 +114,7 @@ class SuiteOpsMixin(_ClientProtocol):
             cmd.extend(["-c", str(packets_per_file)])
         if seconds_per_file > 0:
             cmd.extend(["-i", str(seconds_per_file)])
-        cmd.extend([input_file, output_prefix])
+        cmd.extend([self._safe_cli_path(input_file), self._safe_cli_path(output_prefix)])
         return await self._run_command(cmd)
 
     async def editcap_time_shift(self, input_file: str, output_file: str, seconds: float) -> str:
@@ -132,7 +132,7 @@ class SuiteOpsMixin(_ClientProtocol):
             return json.dumps(output_validation)
 
         editcap_path = self._get_checked_tool_path("editcap")
-        cmd = [editcap_path, "-t", str(seconds), input_file, output_file]
+        cmd = [editcap_path, "-t", str(seconds), self._safe_cli_path(input_file), self._safe_cli_path(output_file)]
         return await self._run_command(cmd)
 
     async def editcap_deduplicate(self, input_file: str, output_file: str, duplicate_window: int = 5) -> str:
@@ -150,7 +150,13 @@ class SuiteOpsMixin(_ClientProtocol):
             return json.dumps(output_validation)
 
         editcap_path = self._get_checked_tool_path("editcap")
-        cmd = [editcap_path, "-D", str(duplicate_window), input_file, output_file]
+        cmd = [
+            editcap_path,
+            "-D",
+            str(duplicate_window),
+            self._safe_cli_path(input_file),
+            self._safe_cli_path(output_file),
+        ]
         return await self._run_command(cmd)
 
     async def editcap_extract_frames(self, input_file: str, output_file: str, frame_ranges: str) -> str:
@@ -190,12 +196,13 @@ class SuiteOpsMixin(_ClientProtocol):
                 }
             )
 
+        safe_out = self._safe_cli_path(output_file)
         editcap_path = self._get_checked_tool_path("editcap")
-        cmd = [editcap_path, "-r", input_file, output_file] + frame_tokens
+        cmd = [editcap_path, "-r", self._safe_cli_path(input_file), safe_out] + frame_tokens
         result = await self._run_command(cmd)
 
         ok, text = self._unwrap(result)
-        if ok and os.path.exists(output_file):
+        if ok and os.path.exists(safe_out):
             return self._ok(f"Extracted frames {frame_ranges} to {output_file}\n{text}")
         return result
 
@@ -228,7 +235,7 @@ class SuiteOpsMixin(_ClientProtocol):
             cmd.append("-a")
         if encapsulation:
             cmd.extend(["-E", encapsulation])
-        cmd.extend([input_text_file, output_file])
+        cmd.extend([self._safe_cli_path(input_text_file), self._safe_cli_path(output_file)])
         return await self._run_command(cmd)
 
     async def filter_and_save(self, input_file: str, output_file: str, display_filter: str) -> str:
@@ -241,10 +248,11 @@ class SuiteOpsMixin(_ClientProtocol):
         if not output_validation["success"]:
             return json.dumps(output_validation)
 
-        cmd = [self.tshark_path, "-r", input_file, "-Y", display_filter, "-w", output_file]
+        safe_out = self._safe_cli_path(output_file)
+        cmd = [self.tshark_path, "-r", self._safe_cli_path(input_file), "-Y", display_filter, "-w", safe_out]
         result = await self._run_command(cmd)
 
         ok, text = self._unwrap(result)
-        if ok and os.path.exists(output_file):
+        if ok and os.path.exists(safe_out):
             return self._ok(f"Filtered packets saved to {output_file}\n{text}")
         return result

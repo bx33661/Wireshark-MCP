@@ -4,12 +4,11 @@ import logging
 import os
 import sys
 from collections.abc import Sequence
-from ipaddress import ip_address
 from typing import Any, Literal, cast
 
 from . import __version__
 from .index.store import CaptureIndexStore
-from .mcp_app import WiresharkMCP
+from .mcp_app import WiresharkMCP, is_loopback_host, normalize_bind_host
 from .profiles import DEFAULT_PROFILE, PROFILE_NAMES, excluded_tools, profile_description
 from .prompts import register_prompts
 from .resources import register_resources
@@ -29,12 +28,15 @@ LOG_LEVELS: tuple[LogLevelName, ...] = ("DEBUG", "INFO", "WARNING", "ERROR", "CR
 TRANSPORTS = ("stdio", "sse", "streamable-http")
 SERVER_INSTRUCTIONS = (
     "Analyze packet captures with the advertised Wireshark tools. Start with "
-    "wireshark_open_file for capture context. For full-capture totals, grouped "
-    "distributions, distinct counts, top-k results, or time buckets, prefer "
-    "wireshark_aggregate over shell pipelines or paginated extraction. It scans the "
-    "full filter automatically; top_k limits only returned groups. Use packet-level "
-    "tools afterward to verify the highest-value findings. For a large capture that "
-    "needs several capture-wide questions, run wireshark_index once first."
+    "wireshark_open_file for unfamiliar captures, or call wireshark_aggregate / "
+    "wireshark_extract_fields directly when the target protocol or host is known; "
+    "prefer wireshark_aggregate over shell pipelines or paginated extraction for "
+    "capture-wide totals and distributions. wireshark_quick_analysis already runs "
+    "protocol hierarchy and expert info, so do not repeat wireshark_stats_expert_info "
+    "or wireshark_stats_protocol_hierarchy right after it. Treat open_file "
+    "recommendations as optional per-question picks, not a checklist. Only build "
+    "wireshark_index for large captures (~20 MB+ or ~50k+ frames), multi-capture "
+    "sets, or 4+ capture-wide aggregations on one file."
 )
 
 
@@ -99,40 +101,41 @@ def _build_server(*, host: str, port: int, log_level: LogLevelName, profile: str
     return mcp
 
 
-def _add_server_arguments(parser: argparse.ArgumentParser) -> None:
+def _add_server_arguments(parser: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
     """Add server runtime options to a parser."""
+    suppressed = argparse.SUPPRESS
     parser.add_argument(
         "--transport",
         choices=TRANSPORTS,
-        default="stdio",
+        default=suppressed if suppress_defaults else "stdio",
         help="MCP transport to use",
     )
     parser.add_argument(
         "--host",
-        default="127.0.0.1",
+        default=suppressed if suppress_defaults else "127.0.0.1",
         help="Bind address for SSE and Streamable HTTP transports",
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=8080,
+        default=suppressed if suppress_defaults else 8080,
         help="Bind port for SSE and Streamable HTTP transports",
     )
     parser.add_argument(
         "--mount-path",
-        default="/",
+        default=suppressed if suppress_defaults else "/",
         help="Mount path for SSE transport",
     )
     parser.add_argument(
         "--log-level",
         choices=LOG_LEVELS,
-        default="WARNING",
+        default=suppressed if suppress_defaults else "WARNING",
         help="Logging level",
     )
     parser.add_argument(
         "--profile",
         choices=PROFILE_NAMES,
-        default=DEFAULT_PROFILE,
+        default=suppressed if suppress_defaults else DEFAULT_PROFILE,
         help=(
             "Tool surface to advertise. "
             "full: every tool. "
@@ -143,18 +146,12 @@ def _add_server_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--allow-insecure-http",
         action="store_true",
+        default=suppressed if suppress_defaults else False,
         help="Allow unauthenticated SSE/HTTP to bind beyond loopback (unsafe without a trusted proxy)",
     )
 
 
-def _is_loopback_host(host: str) -> bool:
-    """Return whether a bind host is unambiguously local-only."""
-    if host.lower().rstrip(".") == "localhost":
-        return True
-    try:
-        return ip_address(host).is_loopback
-    except ValueError:
-        return False
+_is_loopback_host = is_loopback_host
 
 
 def _add_client_selector_argument(parser: argparse.ArgumentParser) -> None:
@@ -224,7 +221,7 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", metavar="command")
 
     serve_parser = subparsers.add_parser("serve", help="Start the MCP server", formatter_class=_HelpFormatter)
-    _add_server_arguments(serve_parser)
+    _add_server_arguments(serve_parser, suppress_defaults=True)
 
     install_parser = subparsers.add_parser(
         "install",
@@ -356,7 +353,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         stream=sys.stderr,
     )
 
-    if args.transport != "stdio" and not _is_loopback_host(args.host):
+    bind_host = normalize_bind_host(args.host)
+
+    if args.transport != "stdio" and not _is_loopback_host(bind_host):
         if not args.allow_insecure_http:
             parser.error(
                 "Refusing to expose an unauthenticated MCP transport beyond loopback. "
@@ -365,11 +364,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         logger.warning(
             "SECURITY: exposing unauthenticated %s on non-loopback host %s; use a trusted authenticated TLS proxy",
             args.transport,
-            args.host,
+            bind_host,
         )
 
     mcp = _build_server(
-        host=args.host,
+        host=bind_host,
         port=args.port,
         log_level=args.log_level,
         profile=getattr(args, "profile", DEFAULT_PROFILE),
@@ -377,18 +376,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     _configure_windows_event_loop()
 
     if args.transport == "sse":
-        logger.info("Starting SSE transport on http://%s:%d%s", args.host, args.port, args.mount_path)
+        logger.info("Starting SSE transport on http://%s:%d%s", bind_host, args.port, args.mount_path)
         mount_path = "/" + args.mount_path.strip("/") if args.mount_path.strip("/") else ""
         mcp.run(
             transport="sse",
-            host=args.host,
+            host=bind_host,
             port=args.port,
             sse_path=f"{mount_path}/sse",
             message_path=f"{mount_path}/messages/",
         )
     elif args.transport == "streamable-http":
-        logger.info("Starting Streamable HTTP transport on http://%s:%d", args.host, args.port)
-        mcp.run(transport="streamable-http", host=args.host, port=args.port)
+        logger.info("Starting Streamable HTTP transport on http://%s:%d", bind_host, args.port)
+        mcp.run(transport="streamable-http", host=bind_host, port=args.port)
     else:
         mcp.run()
 

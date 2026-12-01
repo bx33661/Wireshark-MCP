@@ -1,14 +1,86 @@
 """Advanced threat detection and security analysis tools."""
 
+import asyncio
 import logging
 from typing import Any
 
 from ..tshark.client import TSharkClient
-from .envelope import envelope_response, error_response, normalize_tool_result, parse_tool_result
+from .envelope import envelope_response, normalize_tool_result, parse_tool_result
 from .findings import Finding, FindingConstraints, FindingEvidence, finalize_findings
-from .formatting import CRIT, OK, WARN
+from .formatting import CRIT, OK, WARN, tsv_body_and_rows
 
 logger = logging.getLogger("wireshark_mcp")
+
+_TWO_LEVEL_SUFFIXES = frozenset(
+    {
+        "co.uk",
+        "org.uk",
+        "ac.uk",
+        "gov.uk",
+        "net.uk",
+        "me.uk",
+        "com.au",
+        "net.au",
+        "org.au",
+        "edu.au",
+        "co.jp",
+        "ne.jp",
+        "or.jp",
+        "ac.jp",
+        "co.kr",
+        "or.kr",
+        "com.br",
+        "net.br",
+        "org.br",
+        "com.cn",
+        "net.cn",
+        "org.cn",
+        "edu.cn",
+        "gov.cn",
+        "com.tw",
+        "com.hk",
+        "co.nz",
+        "co.in",
+        "com.sg",
+        "com.mx",
+        "co.za",
+    }
+)
+
+
+def _escape_dfilter_str(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _pick_ip(parts: list[str], v4_idx: int, v6_idx: int) -> str:
+    raw = (parts[v4_idx] if len(parts) > v4_idx else "") or (parts[v6_idx] if len(parts) > v6_idx else "")
+    if "," in raw:
+        items = [p.strip() for p in raw.split(",") if p.strip()]
+        return items[-1] if items else ""
+    return raw
+
+
+def _ip_expr(field_base: str, ip: str) -> str:
+    field = f"ipv6.{field_base}" if ":" in ip else f"ip.{field_base}"
+    return f"{field} == {ip}"
+
+
+def _window_seconds(timestamps: list[float]) -> float:
+    return max((max(timestamps) - min(timestamps)) if timestamps else 1.0, 1.0)
+
+
+def _split_base_and_subdomain(qname: str) -> tuple[str, str] | None:
+    clean = qname.rstrip(".").lower()
+    parts = [p for p in clean.split(".") if p]
+    if len(parts) < 3:
+        return None
+    two_label = ".".join(parts[-2:])
+    suffix_len = 3 if two_label in _TWO_LEVEL_SUFFIXES else 2
+    if len(parts) <= suffix_len:
+        return None
+    base = ".".join(parts[-suffix_len:])
+    subdomain = ".".join(parts[:-suffix_len])
+    return base, subdomain
 
 
 def _parse_time(val: str) -> float | None:
@@ -27,12 +99,26 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
         warnings: list[str] = []
         limit = 10000
 
-        # 1. SYN-only packets
-        syn_result = await client.extract_fields(
-            pcap_file,
-            ["frame.number", "ip.src", "ip.dst", "tcp.dstport"],
-            display_filter="tcp.flags.syn == 1 and tcp.flags.ack == 0",
-            limit=limit,
+        # Run SYN, SYN-FIN, and NULL checks concurrently in fixed order.
+        syn_result, synfin_result, null_result = await asyncio.gather(
+            client.extract_fields(
+                pcap_file,
+                ["frame.number", "ip.src", "ip.dst", "tcp.dstport", "ipv6.src", "ipv6.dst"],
+                display_filter="tcp.flags.syn == 1 and tcp.flags.ack == 0",
+                limit=limit,
+            ),
+            client.extract_fields(
+                pcap_file,
+                ["frame.number", "ip.src", "ip.dst", "tcp.dstport", "ipv6.src", "ipv6.dst"],
+                display_filter="tcp.flags.syn == 1 and tcp.flags.fin == 1",
+                limit=50,
+            ),
+            client.extract_fields(
+                pcap_file,
+                ["frame.number", "ip.src", "ip.dst", "tcp.dstport", "ipv6.src", "ipv6.dst"],
+                display_filter="tcp.flags == 0",
+                limit=50,
+            ),
         )
         syn_wrapped = parse_tool_result(syn_result)
         if not syn_wrapped["success"]:
@@ -47,30 +133,23 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
         src_sample_frames: dict[str, list[int]] = {}
 
         if isinstance(syn_data, str) and syn_data.strip():
-            lines = syn_data.strip().splitlines()
-            start_idx = 1 if lines and ("tcp.dstport" in lines[0] or "frame.number" in lines[0]) else 0
-            for line in lines[start_idx:]:
-                parts = line.split("\t")
+            _, rows = tsv_body_and_rows(syn_data, header_hints=("tcp.dstport", "frame.number"))
+            for parts in rows:
                 if len(parts) >= 4:
-                    frame_raw = parts[0].strip().strip('"')
-                    src = parts[1].strip().strip('"')
-                    dst = parts[2].strip().strip('"')
-                    port = parts[3].strip().strip('"')
+                    frame_raw = parts[0]
+                    src = _pick_ip(parts, 1, 4)
+                    dst = _pick_ip(parts, 2, 5)
+                    port = parts[3]
                     if src and port:
                         src_to_ports.setdefault(src, set()).add(port)
-                        src_to_targets.setdefault(src, set()).add(dst)
+                        if dst:
+                            src_to_targets.setdefault(src, set()).add(dst)
                         if frame_raw.isdigit() and len(src_sample_frames.setdefault(src, [])) < 5:
                             src_sample_frames[src].append(int(frame_raw))
 
         failed_checks: list[str] = []
 
         # 2. Stealth scans: SYN-FIN check
-        synfin_result = await client.extract_fields(
-            pcap_file,
-            ["frame.number", "ip.src", "ip.dst", "tcp.dstport"],
-            display_filter="tcp.flags.syn == 1 and tcp.flags.fin == 1",
-            limit=50,
-        )
         synfin_wrapped = parse_tool_result(synfin_result)
         synfin_count = 0
         synfin_frames: list[int] = []
@@ -79,14 +158,12 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                 warnings.append("SYN-FIN scan check reached ceiling of 50 packets.")
             synfin_data = synfin_wrapped.get("data", "")
             if isinstance(synfin_data, str) and synfin_data.strip():
-                sf_lines = synfin_data.strip().splitlines()
-                sf_start = 1 if sf_lines and ("frame.number" in sf_lines[0] or "tcp.dstport" in sf_lines[0]) else 0
-                for line in sf_lines[sf_start:]:
-                    parts = line.split("\t")
-                    if parts and parts[0].strip().strip('"').isdigit():
+                _, sf_rows = tsv_body_and_rows(synfin_data, header_hints=("frame.number", "tcp.dstport"))
+                for parts in sf_rows:
+                    if parts and parts[0].isdigit():
                         synfin_count += 1
                         if len(synfin_frames) < 5:
-                            synfin_frames.append(int(parts[0].strip().strip('"')))
+                            synfin_frames.append(int(parts[0]))
         else:
             failed_checks.append("SYN-FIN stealth scan")
             warnings.append(
@@ -94,12 +171,6 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
             )
 
         # 3. Stealth scans: NULL scan check
-        null_result = await client.extract_fields(
-            pcap_file,
-            ["frame.number", "ip.src", "ip.dst", "tcp.dstport"],
-            display_filter="tcp.flags == 0",
-            limit=50,
-        )
         null_wrapped = parse_tool_result(null_result)
         null_count = 0
         null_frames: list[int] = []
@@ -108,14 +179,12 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                 warnings.append("NULL scan check reached ceiling of 50 packets.")
             null_data = null_wrapped.get("data", "")
             if isinstance(null_data, str) and null_data.strip():
-                nl_lines = null_data.strip().splitlines()
-                nl_start = 1 if nl_lines and ("frame.number" in nl_lines[0] or "tcp.dstport" in nl_lines[0]) else 0
-                for line in nl_lines[nl_start:]:
-                    parts = line.split("\t")
-                    if parts and parts[0].strip().strip('"').isdigit():
+                _, nl_rows = tsv_body_and_rows(null_data, header_hints=("frame.number", "tcp.dstport"))
+                for parts in nl_rows:
+                    if parts and parts[0].isdigit():
                         null_count += 1
                         if len(null_frames) < 5:
-                            null_frames.append(int(parts[0].strip().strip('"')))
+                            null_frames.append(int(parts[0]))
         else:
             failed_checks.append("NULL stealth scan")
             warnings.append(f"NULL scan query failed: {null_wrapped.get('error', {}).get('message', 'query failed')}")
@@ -130,7 +199,7 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                 targets = src_to_targets.get(src, set())
                 evidence.append(
                     FindingEvidence(
-                        filter=f"ip.src == {src} and tcp.flags.syn == 1 and tcp.flags.ack == 0",
+                        filter=f"{_ip_expr('src', src)} and tcp.flags.syn == 1 and tcp.flags.ack == 0",
                         description=f"SYN port scanner candidate: {len(ports)} unique ports across {len(targets)} target host(s)",
                         value=f"Scanner {src} ({len(ports)} ports, {len(targets)} targets)",
                         frame=src_sample_frames.get(src, [None])[0],
@@ -208,6 +277,11 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                 }
                 findings.append(finding_clean)
                 summary_lines.append(f"{WARN} Port scan evaluation incomplete: {', '.join(failed_checks)} failed.")
+            elif len(src_to_ports) == 0:
+                summary_lines.append(
+                    f"{OK} Port scanning check not applicable: 0 TCP SYN, SYN-FIN, or NULL scan candidate packets "
+                    "in capture (UDP scans are not covered)."
+                )
             else:
                 finding_clean = {
                     "observation": f"No port scanning activity detected exceeding threshold of {threshold} unique ports.",
@@ -258,7 +332,7 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
         # Strictly queries only: dns.flags.response == 0
         dns_result = await client.extract_fields(
             pcap_file,
-            ["frame.number", "ip.src", "dns.qry.name", "dns.qry.type"],
+            ["frame.number", "ip.src", "dns.qry.name", "dns.qry.type", "ipv6.src"],
             display_filter="dns.flags.response == 0",
             limit=limit,
         )
@@ -267,8 +341,9 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
             return normalize_tool_result(wrapped)
 
         data = wrapped.get("data", "")
+        is_truncated = wrapped.get("truncated") is True
         warnings: list[str] = []
-        if wrapped.get("truncated") is True:
+        if is_truncated:
             warnings.append(f"DNS query scan reached limit of {limit} queries; results represent partial capture.")
 
         if not isinstance(data, str) or not data.strip():
@@ -281,8 +356,7 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                 coverage={"status": "complete", "scanned": 0, "limit": limit},
             )
 
-        lines = data.strip().splitlines()
-        start_idx = 1 if lines and ("dns.qry.name" in lines[0] or "frame.number" in lines[0]) else 0
+        _, rows = tsv_body_and_rows(data, header_hints=("dns.qry.name", "frame.number"))
 
         long_queries: list[dict[str, Any]] = []
         txt_queries: list[dict[str, Any]] = []
@@ -290,29 +364,30 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
         unique_subdomains: dict[str, set[str]] = {}
         total_queries = 0
 
-        for line in lines[start_idx:]:
-            parts = line.split("\t")
+        for parts in rows:
             if len(parts) >= 4:
-                frame_raw = parts[0].strip().strip('"')
-                src = parts[1].strip().strip('"')
-                qname = parts[2].strip().strip('"')
-                qtype = parts[3].strip().strip('"')
+                frame_raw = parts[0]
+                src = _pick_ip(parts, 1, 4)
+                qname = parts[2].rstrip(".")
+                qtype = parts[3]
                 if not qname:
                     continue
                 total_queries += 1
                 frame_num = int(frame_raw) if frame_raw.isdigit() else None
                 query_by_src[src] = query_by_src.get(src, 0) + 1
 
-                if len(qname) > 50:
+                qname_lower = qname.lower()
+                is_ptr = qtype.upper() in ("12", "PTR") or qname_lower.endswith((".in-addr.arpa", ".ip6.arpa"))
+                if not is_ptr and len(qname) > 50:
                     long_queries.append({"name": qname, "frame": frame_num, "src": src})
-                if qtype in ("16", "TXT"):
+                if qtype.upper() in ("16", "TXT"):
                     txt_queries.append({"name": qname, "frame": frame_num, "src": src})
 
-                parts_domain = qname.split(".")
-                if len(parts_domain) >= 3:
-                    base = ".".join(parts_domain[-2:])
-                    subdomain = ".".join(parts_domain[:-2])
-                    unique_subdomains.setdefault(base, set()).add(subdomain)
+                if not is_ptr:
+                    split_domain = _split_base_and_subdomain(qname)
+                    if split_domain is not None:
+                        base, subdomain = split_domain
+                        unique_subdomains.setdefault(base, set()).add(subdomain)
 
         if total_queries == 0:
             return envelope_response(
@@ -360,7 +435,7 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
             evidence_list.append(
                 FindingEvidence(
                     field="dns.qry.name",
-                    filter=f'dns.flags.response == 0 and dns.qry.name contains "{top_domain}"',
+                    filter=f'dns.flags.response == 0 and dns.qry.name contains "{_escape_dfilter_str(top_domain)}"',
                     description=f"High subdomain cardinality under single base domain ({len(subs)} unique subdomains)",
                     value=f"{top_domain} with {len(subs)} subdomains",
                 )
@@ -378,7 +453,7 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                 "constraints": FindingConstraints(
                     scanned=total_queries,
                     limit=limit,
-                    truncated=bool(warnings),
+                    truncated=is_truncated,
                 ),
                 "next_steps": [
                     "Correlate candidate domains against known CDN and enterprise cloud infrastructure before declaring malicious intent.",
@@ -396,7 +471,7 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                 "constraints": FindingConstraints(
                     scanned=total_queries,
                     limit=limit,
-                    truncated=bool(warnings),
+                    truncated=is_truncated,
                 ),
                 "next_steps": [
                     "Inspect queries from top querying clients using wireshark_extract_dns_queries.",
@@ -413,7 +488,7 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                 "constraints": FindingConstraints(
                     scanned=total_queries,
                     limit=limit,
-                    truncated=bool(warnings),
+                    truncated=is_truncated,
                 ),
                 "next_steps": [
                     "For stealthy tunnels, run wireshark_aggregate with group_by=['dns.qry.name'] over a wider window.",
@@ -432,6 +507,7 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
             },
             scope={"pcap_file": pcap_file, "filter": "dns.flags.response == 0"},
             coverage={"status": "partial" if warnings else "complete", "scanned": total_queries, "limit": limit},
+            truncated=is_truncated or None,
             warnings=warnings if warnings else None,
         )
 
@@ -440,152 +516,182 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
         limit = 10000
         warnings: list[str] = []
         all_timestamps: list[float] = []
+        syn_timestamps: list[float] = []
+        icmp_timestamps: list[float] = []
+        udp_timestamps: list[float] = []
+
+        # Run all 5 DoS signal queries concurrently in fixed order.
+        syn_result, synack_result, icmp_result, udp_result, dns_amp_result = await asyncio.gather(
+            client.extract_fields(
+                pcap_file,
+                ["frame.number", "frame.time_relative", "ip.src", "ip.dst", "ipv6.src", "ipv6.dst"],
+                display_filter="tcp.flags.syn == 1 and tcp.flags.ack == 0",
+                limit=limit,
+            ),
+            client.extract_fields(
+                pcap_file,
+                ["frame.number", "frame.time_relative"],
+                display_filter="tcp.flags.syn == 1 and tcp.flags.ack == 1",
+                limit=limit,
+            ),
+            client.extract_fields(
+                pcap_file,
+                ["frame.number", "frame.time_relative", "ip.src", "ip.dst", "ipv6.src", "ipv6.dst"],
+                display_filter="icmp || icmpv6",
+                limit=limit,
+            ),
+            client.extract_fields(
+                pcap_file,
+                [
+                    "frame.number",
+                    "frame.time_relative",
+                    "ip.dst",
+                    "udp.dstport",
+                    "frame.len",
+                    "ipv6.dst",
+                    "ip.src",
+                    "udp.srcport",
+                    "_ws.col.Protocol",
+                    "ipv6.src",
+                ],
+                display_filter="udp",
+                limit=5000,
+            ),
+            client.extract_fields(
+                pcap_file,
+                ["frame.number", "frame.time_relative", "udp.length"],
+                display_filter="dns.flags.response == 1 and udp.length > 512",
+                limit=1000,
+            ),
+        )
 
         # 1. SYN
-        syn_result = await client.extract_fields(
-            pcap_file,
-            ["frame.number", "frame.time_relative", "ip.src", "ip.dst"],
-            display_filter="tcp.flags.syn == 1 and tcp.flags.ack == 0",
-            limit=limit,
-        )
         syn_wrapped = parse_tool_result(syn_result)
         if not syn_wrapped["success"]:
-            return error_response(f"SYN analysis failed: {syn_wrapped.get('error', {}).get('message', 'tshark error')}")
+            return normalize_tool_result(syn_wrapped)
 
         syn_truncated = syn_wrapped.get("truncated") is True
         if syn_truncated:
             warnings.append(f"SYN search reached ceiling of {limit} packets.")
 
-        syn_lines = syn_wrapped.get("data", "").strip().splitlines() if isinstance(syn_wrapped.get("data"), str) else []
-        syn_start = 1 if syn_lines and ("frame.number" in syn_lines[0] or "ip.src" in syn_lines[0]) else 0
-        syn_count = max(0, len(syn_lines) - syn_start)
-        for line in syn_lines[syn_start:]:
-            parts = line.split("\t")
+        syn_data = syn_wrapped.get("data", "")
+        _, syn_rows = (
+            tsv_body_and_rows(syn_data, header_hints=("frame.number", "ip.src"))
+            if isinstance(syn_data, str)
+            else ("", [])
+        )
+        syn_count = len(syn_rows)
+        for parts in syn_rows:
             if len(parts) >= 2:
                 t = _parse_time(parts[1])
                 if t is not None:
                     all_timestamps.append(t)
+                    syn_timestamps.append(t)
 
         failed_checks: list[str] = []
 
         # 2. SYN-ACK
-        synack_result = await client.extract_fields(
-            pcap_file,
-            ["frame.number", "frame.time_relative"],
-            display_filter="tcp.flags.syn == 1 and tcp.flags.ack == 1",
-            limit=limit,
-        )
         synack_wrapped = parse_tool_result(synack_result)
         synack_count: int | None = None
         if synack_wrapped["success"]:
             if synack_wrapped.get("truncated") is True:
                 warnings.append(f"SYN-ACK search reached ceiling of {limit} packets.")
-            synack_lines = (
-                synack_wrapped.get("data", "").strip().splitlines()
-                if isinstance(synack_wrapped.get("data"), str)
-                else []
+            synack_data = synack_wrapped.get("data", "")
+            _, synack_rows = (
+                tsv_body_and_rows(synack_data, header_hints=("frame.number", "frame.time_relative"))
+                if isinstance(synack_data, str)
+                else ("", [])
             )
-            synack_start = (
-                1
-                if synack_lines and ("frame.number" in synack_lines[0] or "frame.time_relative" in synack_lines[0])
-                else 0
-            )
-            synack_count = max(0, len(synack_lines) - synack_start)
-            for line in synack_lines[synack_start:]:
-                parts = line.split("\t")
+            synack_count = len(synack_rows)
+            for parts in synack_rows:
                 if len(parts) >= 2:
                     t = _parse_time(parts[1])
                     if t is not None:
                         all_timestamps.append(t)
+                        syn_timestamps.append(t)
         else:
             failed_checks.append("SYN-ACK response analysis")
             warnings.append(f"SYN-ACK query failed: {synack_wrapped.get('error', {}).get('message', 'query failed')}")
 
-        # 3. ICMP
-        icmp_result = await client.extract_fields(
-            pcap_file,
-            ["frame.number", "frame.time_relative", "ip.src", "ip.dst"],
-            display_filter="icmp",
-            limit=limit,
-        )
+        # 3. ICMP / ICMPv6
         icmp_wrapped = parse_tool_result(icmp_result)
         icmp_count = 0
         if icmp_wrapped["success"]:
             if icmp_wrapped.get("truncated") is True:
                 warnings.append(f"ICMP search reached ceiling of {limit} packets.")
-            icmp_lines = (
-                icmp_wrapped.get("data", "").strip().splitlines() if isinstance(icmp_wrapped.get("data"), str) else []
+            icmp_data = icmp_wrapped.get("data", "")
+            _, icmp_rows = (
+                tsv_body_and_rows(icmp_data, header_hints=("frame.number", "ip.src"))
+                if isinstance(icmp_data, str)
+                else ("", [])
             )
-            icmp_start = 1 if icmp_lines and ("frame.number" in icmp_lines[0] or "ip.src" in icmp_lines[0]) else 0
-            icmp_count = max(0, len(icmp_lines) - icmp_start)
-            for line in icmp_lines[icmp_start:]:
-                parts = line.split("\t")
+            icmp_count = len(icmp_rows)
+            for parts in icmp_rows:
                 if len(parts) >= 2:
                     t = _parse_time(parts[1])
                     if t is not None:
                         all_timestamps.append(t)
+                        icmp_timestamps.append(t)
         else:
             failed_checks.append("ICMP flood analysis")
             warnings.append(f"ICMP query failed: {icmp_wrapped.get('error', {}).get('message', 'query failed')}")
 
         # 4. UDP
-        udp_result = await client.extract_fields(
-            pcap_file,
-            ["frame.number", "frame.time_relative", "ip.dst", "udp.dstport", "frame.len"],
-            display_filter="udp",
-            limit=5000,
-        )
         udp_wrapped = parse_tool_result(udp_result)
         udp_count = 0
         top_target = ("none", 0)
+        dst_flows: dict[str, set[tuple[str, str, str]]] = {}
+        dst_dissected_protos: dict[str, set[str]] = {}
+        udp_senders: set[str] = set()
         if udp_wrapped["success"]:
             if udp_wrapped.get("truncated") is True:
                 warnings.append("UDP search reached ceiling of 5000 packets.")
-            udp_lines = (
-                udp_wrapped.get("data", "").strip().splitlines() if isinstance(udp_wrapped.get("data"), str) else []
+            udp_data = udp_wrapped.get("data", "")
+            _, udp_rows = (
+                tsv_body_and_rows(udp_data, header_hints=("frame.number", "frame.time_relative"))
+                if isinstance(udp_data, str)
+                else ("", [])
             )
-            udp_start = (
-                1 if udp_lines and ("frame.number" in udp_lines[0] or "frame.time_relative" in udp_lines[0]) else 0
-            )
-            udp_count = max(0, len(udp_lines) - udp_start)
+            udp_count = len(udp_rows)
             dst_counts: dict[str, int] = {}
-            for line in udp_lines[udp_start:]:
-                parts = line.split("\t")
+            for parts in udp_rows:
                 if len(parts) >= 3:
                     t = _parse_time(parts[1])
                     if t is not None:
                         all_timestamps.append(t)
-                    dst = parts[2].strip().strip('"')
+                        udp_timestamps.append(t)
+                    dst = _pick_ip(parts, 2, 5)
+                    dport = parts[3] if len(parts) > 3 else ""
+                    src = _pick_ip(parts, 6, 9) if len(parts) > 6 else ""
+                    sport = parts[7] if len(parts) > 7 else ""
+                    proto = parts[8].strip() if len(parts) > 8 else ""
+                    if src:
+                        udp_senders.add(src)
                     if dst:
                         dst_counts[dst] = dst_counts.get(dst, 0) + 1
+                        if src or sport or dport:
+                            dst_flows.setdefault(dst, set()).add((src, sport, dport))
+                        if proto and proto.upper() not in {"UDP", "DATA", "IPV4", "IPV6"}:
+                            dst_dissected_protos.setdefault(dst, set()).add(proto)
             top_target = max(dst_counts.items(), key=lambda x: x[1]) if dst_counts else ("none", 0)
         else:
             failed_checks.append("UDP flood analysis")
             warnings.append(f"UDP query failed: {udp_wrapped.get('error', {}).get('message', 'query failed')}")
 
         # 5. DNS Amplification
-        dns_amp_result = await client.extract_fields(
-            pcap_file,
-            ["frame.number", "frame.time_relative", "udp.length"],
-            display_filter="dns.flags.response == 1 and udp.length > 512",
-            limit=1000,
-        )
         dns_amp_wrapped = parse_tool_result(dns_amp_result)
         large_dns = 0
         if dns_amp_wrapped["success"]:
             if dns_amp_wrapped.get("truncated") is True:
                 warnings.append("DNS amplification search reached ceiling of 1000 packets.")
-            dns_amp_lines = (
-                dns_amp_wrapped.get("data", "").strip().splitlines()
-                if isinstance(dns_amp_wrapped.get("data"), str)
-                else []
+            dns_amp_data = dns_amp_wrapped.get("data", "")
+            _, dns_amp_rows = (
+                tsv_body_and_rows(dns_amp_data, header_hints=("frame.number", "udp.length"))
+                if isinstance(dns_amp_data, str)
+                else ("", [])
             )
-            dns_amp_start = (
-                1 if dns_amp_lines and ("frame.number" in dns_amp_lines[0] or "udp.length" in dns_amp_lines[0]) else 0
-            )
-            large_dns = max(0, len(dns_amp_lines) - dns_amp_start)
-            for line in dns_amp_lines[dns_amp_start:]:
-                parts = line.split("\t")
+            large_dns = len(dns_amp_rows)
+            for parts in dns_amp_rows:
                 if len(parts) >= 2:
                     t = _parse_time(parts[1])
                     if t is not None:
@@ -596,18 +702,19 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                 f"DNS amplification query failed: {dns_amp_wrapped.get('error', {}).get('message', 'query failed')}"
             )
 
-        duration = max((max(all_timestamps) - min(all_timestamps)) if all_timestamps else 1.0, 1.0)
-        syn_rate = syn_count / duration
-        icmp_rate = icmp_count / duration
-        udp_rate = udp_count / duration
+        duration = _window_seconds(all_timestamps)
+        syn_rate = syn_count / _window_seconds(syn_timestamps)
+        icmp_rate = icmp_count / _window_seconds(icmp_timestamps)
+        udp_rate = udp_count / _window_seconds(udp_timestamps)
 
-        # Single-sided capture detection
-        if (
+        # Single-sided capture detection tracked explicitly (never inferred from unrelated truncation warnings)
+        is_single_sided = bool(
             synack_count is not None
             and syn_count > 50
             and synack_count == 0
             and "SYN-ACK response analysis" not in failed_checks
-        ):
+        )
+        if is_single_sided:
             warnings.append(
                 "Asymmetric or single-sided capture suspected: 0 SYN-ACK responses observed despite SYN activity. "
                 "SYN ratios may reflect tap vantage point rather than a true denial-of-service attack."
@@ -656,7 +763,7 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
             indicators += 1
             evidence_list.append(
                 FindingEvidence(
-                    filter="icmp",
+                    filter="icmp || icmpv6",
                     description=f"ICMP flood candidate: {icmp_count} packets ({icmp_rate:.1f} icmp/s)",
                     value=f"{icmp_rate:.1f} icmp/s",
                 )
@@ -666,20 +773,30 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
             summary_lines.append(f"{OK} ICMP normal ({icmp_count} pkts, {icmp_rate:.1f}/s)")
 
         # UDP Flood evaluation
+        target_ip = top_target[0]
+        flows_for_target = dst_flows.get(target_ip, set())
+        dissected_for_target = dst_dissected_protos.get(target_ip, set())
+        is_single_benign_flow = (
+            len(flows_for_target) == 1 and udp_rate <= 500 and (bool(dissected_for_target) or target_ip in udp_senders)
+        )
         if "UDP flood analysis" in failed_checks:
             summary_lines.append(f"{WARN} UDP flood check failed to execute (inconclusive)")
+        elif top_target[1] > 200 and udp_rate > 50 and is_single_benign_flow:
+            proto_note = ", ".join(sorted(dissected_for_target)) or "bidirectional UDP"
+            summary_lines.append(
+                f"{OK} UDP dominated by single dissected flow -> {target_ip} "
+                f"({udp_count} pkts, {udp_rate:.1f}/s, proto: {proto_note})"
+            )
         elif top_target[1] > 200 and udp_rate > 50:
             indicators += 1
             evidence_list.append(
                 FindingEvidence(
-                    filter=f"udp and ip.dst == {top_target[0]}",
-                    description=f"UDP flood candidate against {top_target[0]}: {top_target[1]} packets",
-                    value=f"{top_target[1]} pkts to {top_target[0]}",
+                    filter=f"udp and {_ip_expr('dst', target_ip)}",
+                    description=f"UDP flood candidate against {target_ip}: {top_target[1]} packets",
+                    value=f"{top_target[1]} pkts to {target_ip}",
                 )
             )
-            summary_lines.append(
-                f"{CRIT} UDP flood candidate: {top_target[1]} pkts -> {top_target[0]} ({udp_rate:.1f}/s)"
-            )
+            summary_lines.append(f"{CRIT} UDP flood candidate: {top_target[1]} pkts -> {target_ip} ({udp_rate:.1f}/s)")
         else:
             summary_lines.append(f"{OK} UDP normal ({udp_count} pkts, {udp_rate:.1f}/s)")
 
@@ -717,7 +834,7 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                     evidence=evidence_list,
                     constraints=FindingConstraints(
                         time_window_seconds=round(duration, 2),
-                        single_sided=bool(warnings),
+                        single_sided=is_single_sided,
                         limit=limit,
                         truncated=any_truncated,
                     ),
@@ -737,7 +854,7 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                     evidence=evidence_list,
                     constraints=FindingConstraints(
                         time_window_seconds=round(duration, 2),
-                        single_sided=bool(warnings),
+                        single_sided=is_single_sided,
                         limit=limit,
                         truncated=any_truncated,
                     ),
@@ -760,7 +877,7 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                         evidence=[],
                         constraints=FindingConstraints(
                             time_window_seconds=round(duration, 2),
-                            single_sided=bool(warnings),
+                            single_sided=is_single_sided,
                             limit=limit,
                             truncated=any_truncated,
                         ),
@@ -773,6 +890,11 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                     0,
                     f"{WARN} Partial DoS/DDoS evaluation: successful checks showed no floods, but {len(failed_checks)} check(s) failed.",
                 )
+            elif (syn_count + (synack_count or 0) + icmp_count + udp_count + large_dns) == 0:
+                summary_lines.insert(
+                    0,
+                    f"{OK} DoS/DDoS check not applicable: 0 TCP SYN, ICMP, UDP, or DNS amplification packets in capture.",
+                )
             else:
                 findings.append(
                     Finding(
@@ -782,7 +904,7 @@ def make_threat_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                         evidence=[],
                         constraints=FindingConstraints(
                             time_window_seconds=round(duration, 2),
-                            single_sided=bool(warnings),
+                            single_sided=is_single_sided,
                             limit=limit,
                             truncated=any_truncated,
                         ),

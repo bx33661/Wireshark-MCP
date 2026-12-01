@@ -4,7 +4,7 @@
 
 `wireshark_aggregate` normally re-dissects the whole capture with tshark for every question. On a 1 GB capture that is close to a minute per call, and changing one parameter pays the full cost again. The capture index pays the dissection once: a single tshark pass writes the common fields of every packet into a local DuckDB file, and later statistics read that file instead.
 
-The index is an optional extra. Without it nothing changes.
+The index is an optional extra. Without it nothing changes. **When to build:** skip `wireshark_index` on small captures (< ~20 MB / < 50,000 frames) when fewer than ~4 capture-wide aggregations are needed — building once takes longer than 1–3 direct `wireshark_aggregate` passes. Build it for large captures, multi-capture sets (`timeline` / `diff` / SQL), or 4+ repeated aggregations over the same file.
 
 ```bash
 pip install 'wireshark-mcp[index]'

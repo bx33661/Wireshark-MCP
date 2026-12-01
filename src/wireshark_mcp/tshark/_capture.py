@@ -19,7 +19,11 @@ class CaptureMixin(_ClientProtocol):
 
     async def list_interfaces(self) -> str:
         """List interfaces (-D)."""
-        backend = self._select_capture_backend_path()
+        backend_name = self._select_capture_backend()
+        required = self._require_tool(backend_name)
+        if not required["success"]:
+            return json.dumps(required)
+        backend = self._get_checked_tool_path(backend_name)
         return await self._run_command([backend, "-D"])
 
     async def capture_packets(
@@ -36,8 +40,12 @@ class CaptureMixin(_ClientProtocol):
         if not output_validation["success"]:
             return json.dumps(output_validation)
 
-        backend = self._select_capture_backend_path()
-        cmd = [backend, "-i", interface, "-w", output_file]
+        backend_name = self._select_capture_backend()
+        required = self._require_tool(backend_name)
+        if not required["success"]:
+            return json.dumps(required)
+        backend = self._get_checked_tool_path(backend_name)
+        cmd = [backend, "-i", interface, "-w", self._safe_cli_path(output_file)]
 
         if duration < 0 or duration > self.MAX_CAPTURE_DURATION:
             return json.dumps(

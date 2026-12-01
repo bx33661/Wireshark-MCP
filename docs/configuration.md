@@ -60,7 +60,7 @@ The server finds the suite on `PATH` and in the usual install locations. Overrid
 
 Live capture uses `dumpcap` when it is found and `tshark` otherwise. `dumpcap` does not load extcap interfaces (USBPcap, `sshdump`, `etwdump`, `ciscodump` and others), so set `WIRESHARK_MCP_CAPTURE_BACKEND=tshark` to list and capture them. Any other value keeps the default.
 
-`wireshark-mcp doctor` shows which binary was found for each and through which variable.
+`wireshark-mcp doctor` shows the resolved executable path for each binary, the selected capture backend, and warnings for missing or non-executable overrides.
 
 ## Limits
 

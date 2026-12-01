@@ -13,6 +13,7 @@ to the finding ids, the same binding the evaluation harness uses for traces.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -21,7 +22,10 @@ import secrets
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 from .tools.findings import SEVERITY_ORDER
 
@@ -50,36 +54,79 @@ def sha256_file(path: Path) -> str:
 
 
 class CaseStore:
-    """Read and write case files in one directory."""
+    """Read and write case files across an ordered list of candidate roots."""
 
-    def __init__(self, root: Path) -> None:
-        self.root = root
+    def __init__(self, root: Path, fallback_roots: Sequence[Path] = ()) -> None:
+        roots: list[Path] = []
+        seen: set[Path] = set()
+        for candidate in (root, *fallback_roots):
+            if candidate not in seen:
+                seen.add(candidate)
+                roots.append(candidate)
+        self._roots = roots
+        self.root = roots[0]
 
-    def _path(self, case_id: str) -> Path:
+    def _path(self, case_id: str, root: Path | None = None) -> Path:
         if not CASE_ID_PATTERN.match(case_id):
             raise CaseError("case_id must look like case-<12 hex digits>.")
-        return self.root / f"{case_id}.json"
+        return (root or self.root) / f"{case_id}.json"
+
+    def _existing_path(self, case_id: str) -> Path | None:
+        self._path(case_id)
+        for candidate_root in self._roots:
+            candidate = self._path(case_id, candidate_root)
+            if candidate.is_file():
+                return candidate
+        return None
 
     def load(self, case_id: str) -> dict[str, Any]:
-        path = self._path(case_id)
-        if not path.is_file():
+        path = self._existing_path(case_id)
+        if path is None:
             raise CaseError(f"Case not found: {case_id}")
-        case: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            case = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise CaseError(f"Case file is corrupted: {case_id}") from exc
+        if not isinstance(case, dict) or not isinstance(case.get("case_id"), str):
+            raise CaseError(f"Case file is corrupted: {case_id}")
         return case
 
     def _save(self, case: dict[str, Any]) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
+        case_id = case["case_id"]
+        self._path(case_id)
         case["updated_at"] = _now()
-        path = self._path(case["case_id"])
-        fd, temporary = tempfile.mkstemp(prefix=".case-", suffix=".json", dir=self.root)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(case, handle, ensure_ascii=False, indent=2)
-                handle.write("\n")
-            os.replace(temporary, path)
-        except BaseException:
-            Path(temporary).unlink(missing_ok=True)
-            raise
+        existing = self._existing_path(case_id)
+        candidates = (
+            [existing.parent, *[r for r in self._roots if r != existing.parent]]
+            if existing is not None
+            else self._roots
+        )
+        last_perm_error: OSError | None = None
+        for candidate_root in candidates:
+            temporary: str | None = None
+            try:
+                candidate_root.mkdir(parents=True, exist_ok=True)
+                path = self._path(case_id, candidate_root)
+                fd, temporary = tempfile.mkstemp(prefix=".case-", suffix=".json", dir=candidate_root)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(case, handle, ensure_ascii=False, indent=2)
+                    handle.write("\n")
+                os.replace(temporary, path)
+                self.root = candidate_root
+                return
+            except OSError as exc:
+                if temporary is not None:
+                    Path(temporary).unlink(missing_ok=True)
+                if isinstance(exc, PermissionError) or exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}:
+                    last_perm_error = exc
+                    continue
+                raise
+            except BaseException:
+                if temporary is not None:
+                    Path(temporary).unlink(missing_ok=True)
+                raise
+        if last_perm_error is not None:
+            raise last_perm_error
 
     def create(self, title: str, captures: list[Path]) -> dict[str, Any]:
         if not title.strip():
@@ -126,11 +173,15 @@ class CaseStore:
         if isinstance(pcap, str) and known and str(Path(pcap).resolve()) not in known:
             warnings.append(f"Recorded result was produced from {pcap}, which is not one of this case's captures.")
         sequence = len(case["queries"]) + 1
+        envelope_tool = envelope.get("tool")
+        resolved_tool = (
+            tool or (envelope_tool if isinstance(envelope_tool, str) else "") or (tools[0] if len(tools) == 1 else "")
+        )
         case["queries"].append(
             {
                 "seq": sequence,
                 "recorded_at": _now(),
-                "tool": tool or (tools[0] if len(tools) == 1 else ""),
+                "tool": resolved_tool,
                 "scope": scope,
                 "coverage": envelope.get("coverage"),
                 "truncated": envelope.get("truncated", False),
@@ -182,22 +233,29 @@ class CaseStore:
         return {"notes": len(case["notes"])}
 
     def list_cases(self) -> list[dict[str, Any]]:
-        if not self.root.is_dir():
-            return []
-        cases = []
-        for path in sorted(self.root.glob("case-*.json")):
-            try:
-                case = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+        cases: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for candidate_root in self._roots:
+            if not candidate_root.is_dir():
                 continue
-            cases.append(
-                {
-                    "case_id": case.get("case_id"),
-                    "title": case.get("title"),
-                    "updated_at": case.get("updated_at"),
-                    "findings": len(case.get("findings", {})),
-                }
-            )
+            for path in sorted(candidate_root.glob("case-*.json")):
+                try:
+                    case = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                case_id = case.get("case_id")
+                if isinstance(case_id, str):
+                    if case_id in seen_ids:
+                        continue
+                    seen_ids.add(case_id)
+                cases.append(
+                    {
+                        "case_id": case_id,
+                        "title": case.get("title"),
+                        "updated_at": case.get("updated_at"),
+                        "findings": len(case.get("findings", {})),
+                    }
+                )
         return sorted(cases, key=lambda item: str(item["updated_at"]), reverse=True)
 
 
@@ -223,7 +281,9 @@ def summarize_case(case: dict[str, Any]) -> dict[str, Any]:
         "captures": case["captures"],
         "queries": len(case["queries"]),
         "partial_queries": sum(
-            1 for query in case["queries"] if (query.get("coverage") or {}).get("status") not in (None, "complete")
+            1
+            for query in case["queries"]
+            if (query.get("coverage") or {}).get("status") not in (None, "complete") or bool(query.get("truncated"))
         ),
         "verdicts": verdicts,
         "findings": findings,

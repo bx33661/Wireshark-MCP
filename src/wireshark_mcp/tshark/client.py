@@ -4,10 +4,13 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
+import re
 
 # Subprocess execution is restricted to allowlisted Wireshark binaries and never uses a shell.
 import subprocess  # nosec B404
 import sys
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +29,44 @@ from ._validation import ValidationMixin
 from .cache import ResultCache
 
 logger = logging.getLogger("wireshark_mcp")
+
+_BASELINE_STDERR_CACHE: dict[str, frozenset[str]] = {}
+
+
+def _get_baseline_stderr_lines(binary_path: str) -> frozenset[str]:
+    """Return cached benign startup stderr lines emitted by ``binary_path -v``."""
+    if not binary_path or not os.path.isfile(binary_path):
+        return frozenset()
+    if Path(binary_path).name.lower() not in {"tshark", "tshark.exe"}:
+        return frozenset()
+    try:
+        cache_key = str(Path(binary_path).resolve())
+    except OSError:
+        cache_key = binary_path
+    cached = _BASELINE_STDERR_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "stdin": subprocess.DEVNULL,
+        "timeout": 3,
+    }
+    if sys.platform == "win32":
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if create_no_window:
+            kwargs["creationflags"] = create_no_window
+    try:
+        proc = subprocess.run([binary_path, "-v"], **kwargs)  # nosec B603
+        lines = frozenset(line.strip() for line in (proc.stderr or "").splitlines() if line.strip())
+    except Exception:
+        lines = frozenset()
+    _BASELINE_STDERR_CACHE[cache_key] = lines
+    return lines
+
+
+class _StreamByteLimitError(Exception):
+    """Internal signal raised when bounded streaming exceeds its byte ceiling."""
 
 
 class WiresharkSuiteClient(
@@ -48,6 +89,20 @@ class WiresharkSuiteClient(
     MAX_STDOUT_BYTES = 16 * 1024 * 1024
     MAX_STREAM_STDOUT_BYTES = 50 * 1024 * 1024
     MAX_STDERR_BYTES = 1024 * 1024
+
+    @classmethod
+    def _filter_benign_stderr(cls, binary_path: str, stderr: str) -> str:
+        """Strip host-global baseline startup stderr lines unrelated to the capture."""
+        if not stderr:
+            return ""
+        baseline = _get_baseline_stderr_lines(binary_path)
+        if not baseline:
+            return stderr
+        kept = [line for line in stderr.splitlines() if line.strip() not in baseline]
+        if not kept:
+            return ""
+        joined = "\n".join(kept)
+        return joined + ("\n" if stderr.endswith("\n") else "")
 
     @staticmethod
     def _is_capture_short_read(binary: str, returncode: int | None, stderr: str) -> bool:
@@ -80,7 +135,7 @@ class WiresharkSuiteClient(
 
         self._allowed_dirs: list[Path] | None = None
         if allowed_dirs:
-            resolved_dirs = [Path(d).resolve() for d in allowed_dirs]
+            resolved_dirs = [Path(d).expanduser().resolve() for d in allowed_dirs]
             invalid_dirs = [str(path) for path in resolved_dirs if not path.is_dir()]
             if invalid_dirs:
                 raise ValueError("Allowed directories must already exist and be directories")
@@ -123,33 +178,96 @@ class WiresharkSuiteClient(
             return False, result
         return True, result
 
-    @staticmethod
-    def _output_paths(cmd: list[str]) -> list[str]:
-        """Return files a command writes to via `-w`, so their cache can be dropped."""
+    @classmethod
+    def _output_paths(cls, cmd: list[str]) -> list[str]:
+        """Return files a command writes to so their cache entries can be invalidated."""
         paths: list[str] = []
         for i, arg in enumerate(cmd):
             if arg == "-w" and i + 1 < len(cmd):
                 paths.append(cmd[i + 1])
+            elif arg.startswith("-w") and len(arg) > 2:
+                paths.append(arg[2:])
+
+        binary = cls._get_binary_name(cmd[0]).removesuffix(".exe") if cmd else ""
+        if binary == "editcap":
+            if "-r" in cmd:
+                r_idx = cmd.index("-r")
+                if r_idx + 2 < len(cmd):
+                    paths.append(cmd[r_idx + 2])
+            elif len(cmd) >= 3:
+                paths.append(cmd[-1])
+        elif binary == "text2pcap" and len(cmd) >= 3:
+            paths.append(cmd[-1])
         return paths
 
-    @staticmethod
-    def _redact_command(cmd: list[str]) -> str:
-        """Render a command without exposing passphrases or key-log paths."""
+    @classmethod
+    def _is_cacheable_command(cls, cmd: list[str]) -> bool:
+        """Cache only read-only offline tshark commands without side-effecting write flags."""
+        if not cmd:
+            return False
+        binary = cls._get_binary_name(cmd[0]).removesuffix(".exe")
+        if binary != "tshark":
+            return False
+        has_read = False
+        for arg in cmd[1:]:
+            if arg == "-r" or (arg.startswith("-r") and len(arg) > 2) or arg.split("=", 1)[0] == "--read-file":
+                has_read = True
+            elif (
+                arg in ("-w", "-i", "-D")
+                or (arg.startswith(("-w", "-i")) and len(arg) > 2)
+                or arg.split("=", 1)[0]
+                in ("--write-file", "--interface", "--export-objects", "--export-tls-session-keys")
+            ):
+                return False
+        return has_read
+
+    @classmethod
+    def _extract_read_file(cls, cmd: list[str]) -> str | None:
+        """Extract the offline input capture path if ``cmd`` is cacheable."""
+        if not cls._is_cacheable_command(cmd):
+            return None
+        for i, arg in enumerate(cmd[1:], start=1):
+            if arg == "-r" and i + 1 < len(cmd):
+                return cmd[i + 1]
+            if arg.startswith("-r") and len(arg) > 2:
+                return arg[2:]
+            if arg.startswith("--read-file="):
+                return arg.split("=", 1)[1]
+            if arg == "--read-file" and i + 1 < len(cmd):
+                return cmd[i + 1]
+        return None
+
+    _SENSITIVE_UAT_RE = re.compile(r"^uat:([A-Za-z0-9_.-]+):(.*)$", re.DOTALL)
+    _SENSITIVE_PREF_RE = re.compile(
+        r"^([a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.(?:[a-z0-9_.-]*(?:keylog|key_file|key_info_file|private_key|privkey|decipherkey|passphrase|password|secret|_pwd)[a-z0-9_.-]*|file|key)):(.+)$",
+        re.IGNORECASE | re.DOTALL,
+    )
+
+    @classmethod
+    def _redact_arg(cls, arg: str) -> str | None:
+        """Return a redacted replacement for a sensitive argument, or None if safe."""
+        uat_match = cls._SENSITIVE_UAT_RE.match(arg)
+        if uat_match:
+            return f"uat:{uat_match.group(1)}:<redacted>"
+        pref_match = cls._SENSITIVE_PREF_RE.match(arg)
+        if pref_match:
+            return f"{pref_match.group(1)}:<redacted>"
+        return None
+
+    @classmethod
+    def _redact_command(cls, cmd: list[str]) -> str:
+        """Render a command without exposing passphrases, UATs, or key/keylog paths."""
         redacted: list[str] = []
         for arg in cmd:
-            if arg.startswith("uat:80211_keys:"):
-                redacted.append("uat:80211_keys:<redacted>")
-            elif arg.startswith("tls.keylog_file:"):
-                redacted.append("tls.keylog_file:<redacted>")
-            else:
-                redacted.append(arg)
+            replacement = cls._redact_arg(arg)
+            redacted.append(replacement if replacement is not None else arg)
         return " ".join(redacted)
 
-    @staticmethod
-    def _redact_diagnostics(text: str, cmd: list[str]) -> str:
+    @classmethod
+    def _redact_diagnostics(cls, text: str, cmd: list[str]) -> str:
         """Remove sensitive command arguments from subprocess diagnostics."""
         for arg in cmd:
-            if arg.startswith(("uat:80211_keys:", "tls.keylog_file:")):
+            if cls._redact_arg(arg) is not None:
                 text = text.replace(arg, "<redacted>")
         return text
 
@@ -197,6 +315,63 @@ class WiresharkSuiteClient(
                     proc.kill()
                 return bytes(chunks[:maximum]), True
 
+    @staticmethod
+    async def _iter_lines_bounded(
+        stream: asyncio.StreamReader,
+        max_bytes: int,
+        proc: asyncio.subprocess.Process,
+    ) -> AsyncIterator[bytes]:
+        """Yield newline-delimited lines using bounded chunk reads without 64 KiB LimitOverrunError."""
+        read_fn = getattr(stream, "read", None)
+        if read_fn is None:
+            total_bytes = 0
+            while True:
+                line_bytes = await stream.readline()
+                if not line_bytes:
+                    return
+                total_bytes += len(line_bytes)
+                if total_bytes > max_bytes:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    raise _StreamByteLimitError
+                yield line_bytes
+
+        buffer = bytearray()
+        yielded_bytes = 0
+        while True:
+            remaining = max_bytes + 1 - yielded_bytes - len(buffer)
+            if remaining <= 0:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                raise _StreamByteLimitError
+            chunk = await read_fn(min(64 * 1024, remaining))
+            if not chunk:
+                if buffer:
+                    yielded_bytes += len(buffer)
+                    if yielded_bytes > max_bytes:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                        raise _StreamByteLimitError
+                    yield bytes(buffer)
+                return
+            buffer.extend(chunk)
+            while True:
+                nl = buffer.find(b"\n")
+                if nl < 0:
+                    break
+                line_bytes = bytes(buffer[: nl + 1])
+                del buffer[: nl + 1]
+                yielded_bytes += len(line_bytes)
+                if yielded_bytes > max_bytes:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    raise _StreamByteLimitError
+                yield line_bytes
+            if yielded_bytes + len(buffer) > max_bytes:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                raise _StreamByteLimitError
+
     async def _read_process_output(
         self,
         proc: asyncio.subprocess.Process,
@@ -205,20 +380,25 @@ class WiresharkSuiteClient(
         offset_lines: int = 0,
         stream_limit: bool = False,
         timeout: int = 30,
-    ) -> tuple[str, str, bool, str | None, bool]:
+    ) -> tuple[str, str, bool, str | None, bool, bool]:
         """Read process stdout and stderr with optional streaming truncation.
 
-        Returns (final_output, error, truncated, raw_to_cache, byte_limit_exceeded).
+        Returns (final_output, error, truncated, raw_to_cache, byte_limit_exceeded, killed_for_limit).
         """
-        can_stream = stream_limit and limit_lines > 0 and proc.stdout is not None and hasattr(proc.stdout, "readline")
+        can_stream = (
+            stream_limit
+            and limit_lines > 0
+            and proc.stdout is not None
+            and (hasattr(proc.stdout, "read") or hasattr(proc.stdout, "readline"))
+        )
 
         if can_stream:
             lines: list[str] = []
             target_lines = offset_lines + limit_lines
             truncated = False
+            killed_for_limit = False
             stdout_exceeded = False
             read_lines = 0
-            total_stdout_bytes = 0
 
             stderr_task = (
                 asyncio.create_task(self._read_stream_bounded(proc.stderr, self.MAX_STDERR_BYTES, proc))
@@ -230,24 +410,20 @@ class WiresharkSuiteClient(
             if stdout_stream is None:  # defensive: guarded by can_stream above
                 raise RuntimeError("subprocess stdout pipe is unavailable")
             try:
-                while True:
-                    line_bytes = await stdout_stream.readline()
-                    if not line_bytes:
-                        break
-                    total_stdout_bytes += len(line_bytes)
-                    if total_stdout_bytes > self.MAX_STDOUT_BYTES:
-                        truncated = True
-                        stdout_exceeded = True
-                        with contextlib.suppress(ProcessLookupError):
-                            proc.kill()
-                        break
-                    read_lines += 1
-                    if read_lines > target_lines:
-                        truncated = True
-                        with contextlib.suppress(ProcessLookupError):
-                            proc.kill()
-                        break
-                    lines.append(line_bytes.decode("utf-8", errors="replace").rstrip("\r\n"))
+                try:
+                    async for line_bytes in self._iter_lines_bounded(stdout_stream, self.MAX_STDOUT_BYTES, proc):
+                        read_lines += 1
+                        if read_lines > target_lines:
+                            truncated = True
+                            killed_for_limit = True
+                            with contextlib.suppress(ProcessLookupError):
+                                proc.kill()
+                            break
+                        lines.append(line_bytes.decode("utf-8", errors="replace").rstrip("\r\n"))
+                except _StreamByteLimitError:
+                    truncated = True
+                    stdout_exceeded = True
+                    killed_for_limit = True
             except (asyncio.CancelledError, Exception):
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
@@ -270,7 +446,7 @@ class WiresharkSuiteClient(
                     f"\n\n[Showing {limit_lines}/{read_lines} lines. Next: offset={offset_lines + limit_lines}]"
                 )
             raw_to_cache = "\n".join(lines) if not truncated and not stdout_exceeded else None
-            return final_output, error, truncated, raw_to_cache, (stdout_exceeded or stderr_exceeded)
+            return final_output, error, truncated, raw_to_cache, (stdout_exceeded or stderr_exceeded), killed_for_limit
 
         stdout_pipe = getattr(proc, "stdout", None)
         stderr_pipe = getattr(proc, "stderr", None)
@@ -304,7 +480,7 @@ class WiresharkSuiteClient(
         output = stdout.decode("utf-8", errors="replace")
         error = stderr.decode("utf-8", errors="replace")
         final_output, truncated = self._paginate(output, limit_lines, offset_lines)
-        return final_output, error, truncated, output if not exceeded else None, exceeded
+        return final_output, error, truncated, output if not exceeded else None, exceeded, False
 
     async def _stream_field_rows(
         self,
@@ -378,43 +554,39 @@ class WiresharkSuiteClient(
             stdout = proc.stdout
             if stdout is None:
                 raise RuntimeError("subprocess stdout pipe is unavailable")
-            while True:
-                line_bytes = await stdout.readline()
-                if not line_bytes:
-                    break
-                bytes_read += len(line_bytes)
-                if bytes_read > self.MAX_STREAM_STDOUT_BYTES:
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-                    return {
-                        "success": False,
-                        "rows": rows,
-                        "bytes_read": bytes_read,
-                        "error": {
-                            "type": "LimitExceeded",
-                            "message": f"Streamed stdout exceeded {self.MAX_STREAM_STDOUT_BYTES} bytes",
-                        },
-                    }
-                line = line_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
-                if not header_seen:
-                    header_seen = True
-                    continue
-                if not line:
-                    continue
-                if rows >= max_rows:
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
-                    return {
-                        "success": False,
-                        "rows": rows,
-                        "bytes_read": bytes_read,
-                        "error": {
-                            "type": "LimitExceeded",
-                            "message": f"Matching packet rows exceed the {max_rows} row limit",
-                        },
-                    }
-                consumer([cell.strip().strip('"') for cell in line.split("\t")])
-                rows += 1
+            try:
+                async for line_bytes in self._iter_lines_bounded(stdout, self.MAX_STREAM_STDOUT_BYTES, proc):
+                    bytes_read += len(line_bytes)
+                    line = line_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if not header_seen:
+                        header_seen = True
+                        continue
+                    if not line:
+                        continue
+                    if rows >= max_rows:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                        return {
+                            "success": False,
+                            "rows": rows,
+                            "bytes_read": bytes_read,
+                            "error": {
+                                "type": "LimitExceeded",
+                                "message": f"Matching packet rows exceed the {max_rows} row limit",
+                            },
+                        }
+                    consumer([_unquote_tsv_cell(cell) for cell in line.split("\t")])
+                    rows += 1
+            except _StreamByteLimitError:
+                return {
+                    "success": False,
+                    "rows": rows,
+                    "bytes_read": self.MAX_STREAM_STDOUT_BYTES + 1,
+                    "error": {
+                        "type": "LimitExceeded",
+                        "message": f"Streamed stdout exceeded {self.MAX_STREAM_STDOUT_BYTES} bytes",
+                    },
+                }
 
             await proc.wait()
             stderr = ""
@@ -434,7 +606,10 @@ class WiresharkSuiteClient(
             # Old tshark (3.x/4.0/4.2) reports a mid-packet truncation with exit
             # code 2; 4.4+ uses the dedicated warning code 14. Either way the rows
             # dissected so far are valid, so both downgrade when output exists.
-            if proc.returncode != 0 and not (self._is_capture_short_read(binary, proc.returncode, stderr) and rows > 0):
+            short_read = (
+                proc.returncode != 0 and self._is_capture_short_read(binary, proc.returncode, stderr) and rows > 0
+            )
+            if proc.returncode != 0 and not short_read:
                 return {
                     "success": False,
                     "rows": rows,
@@ -446,8 +621,11 @@ class WiresharkSuiteClient(
                     },
                 }
             result: FieldStreamResult = {"success": True, "rows": rows, "bytes_read": bytes_read}
-            if stderr:
-                result["stderr"] = self._redact_diagnostics(stderr, cmd)
+            if short_read:
+                result["short_read"] = True
+            filtered_stderr = self._filter_benign_stderr(cmd[0], stderr)
+            if filtered_stderr:
+                result["stderr"] = self._redact_diagnostics(filtered_stderr, cmd)
             return result
 
         try:
@@ -499,6 +677,7 @@ class WiresharkSuiteClient(
         *,
         timeout: int,
         max_bytes: int,
+        min_lines: int = 1,
     ) -> dict[str, Any]:
         """Run one allowlisted command with stdout written straight to ``dest``.
 
@@ -562,7 +741,7 @@ class WiresharkSuiteClient(
                             "success": False,
                             "error": {"type": "TimeoutError", "message": f"Command timed out after {timeout} seconds"},
                         }
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, Exception):
                 await stop()
                 raise
 
@@ -571,9 +750,13 @@ class WiresharkSuiteClient(
             stderr_bytes, _ = await stderr_task
             stderr = stderr_bytes.decode("utf-8", errors="replace")
         bytes_written = dest.stat().st_size
-        if proc.returncode != 0 and not (
-            self._is_capture_short_read(binary, proc.returncode, stderr) and bytes_written
-        ):
+        short_read = (
+            proc.returncode != 0
+            and self._is_capture_short_read(binary, proc.returncode, stderr)
+            and bytes_written > 0
+            and _has_at_least_lines(dest, min_lines)
+        )
+        if proc.returncode != 0 and not short_read:
             return {
                 "success": False,
                 "error": {
@@ -583,8 +766,11 @@ class WiresharkSuiteClient(
                 },
             }
         result: dict[str, Any] = {"success": True, "bytes_written": bytes_written}
-        if stderr:
-            result["stderr"] = self._redact_diagnostics(stderr, cmd)
+        if short_read:
+            result["short_read"] = True
+        filtered_stderr = self._filter_benign_stderr(cmd[0], stderr)
+        if filtered_stderr:
+            result["stderr"] = self._redact_diagnostics(filtered_stderr, cmd)
         return result
 
     async def _run_command(
@@ -596,11 +782,7 @@ class WiresharkSuiteClient(
         stream_limit: bool = False,
     ) -> str:
         """Run command with error handling, validation, timeout, and caching."""
-        pcap_file = None
-        if "-r" in cmd:
-            r_idx = cmd.index("-r")
-            if r_idx + 1 < len(cmd):
-                pcap_file = cmd[r_idx + 1]
+        pcap_file = self._extract_read_file(cmd)
 
         # The cache stores the full, unpaginated stdout keyed by the command only.
         # Pagination is applied *after* retrieval so different offset/limit values
@@ -641,7 +823,14 @@ class WiresharkSuiteClient(
             proc = await asyncio.create_subprocess_exec(*cmd, **process_kwargs)
 
             try:
-                final_output, error, truncated, raw_to_cache, byte_limit_exceeded = await asyncio.wait_for(
+                (
+                    final_output,
+                    error,
+                    truncated,
+                    raw_to_cache,
+                    byte_limit_exceeded,
+                    killed_for_limit,
+                ) = await asyncio.wait_for(
                     self._read_process_output(
                         proc,
                         limit_lines=limit_lines,
@@ -690,13 +879,14 @@ class WiresharkSuiteClient(
                     }
                 )
 
-            if proc.returncode != 0 and not truncated:
+            if proc.returncode != 0 and not killed_for_limit:
                 # A capture truncated mid-packet (a sniffer killed with pkill leaves
                 # exactly this) makes tshark exit 14 on 4.4+ and 2 on older releases
                 # while the rows dissected so far stay valid, and stderr carries the
                 # "cut short" note. Downgrade to a success envelope with that note
                 # instead of failing every tool on an otherwise usable capture.
                 if self._is_capture_short_read(binary, proc.returncode, error) and final_output:
+                    truncated = True
                     logger.warning(
                         "tshark reported a truncated capture (exit %d); returning partial output: %s",
                         proc.returncode,
@@ -723,7 +913,7 @@ class WiresharkSuiteClient(
             if pcap_file and raw_to_cache is not None and proc.returncode == 0:
                 self._cache.put(pcap_file, cmd, raw_to_cache)
 
-            stderr_note = error if (error and not truncated) else ""
+            stderr_note = self._filter_benign_stderr(cmd[0], error) if (error and not killed_for_limit) else ""
             return self._ok(final_output, stderr_note, truncated=truncated)
 
         except Exception as e:
@@ -738,6 +928,28 @@ class WiresharkSuiteClient(
                     },
                 }
             )
+
+
+def _unquote_tsv_cell(cell: str) -> str:
+    """Decode one TSV cell emitted by tshark (RFC-4180 doubled quotes under quote=d)."""
+    s = cell.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1].replace('""', '"')
+    return s
+
+
+def _has_at_least_lines(path: Path, min_lines: int) -> bool:
+    """Return True when ``path`` has at least ``min_lines`` non-empty lines."""
+    if min_lines <= 1:
+        return path.stat().st_size > 0
+    seen = 0
+    with path.open("rb") as handle:
+        for line in handle:
+            if line.strip():
+                seen += 1
+                if seen >= min_lines:
+                    return True
+    return False
 
 
 TSharkClient = WiresharkSuiteClient

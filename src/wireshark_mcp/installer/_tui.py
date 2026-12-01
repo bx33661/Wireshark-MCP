@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import sys
 
+from ._clients import is_client_detected
+
 _ANSI_HIDE_CURSOR = "\x1b[?25l"
 _ANSI_SHOW_CURSOR = "\x1b[?25h"
 _ANSI_CLEAR_LINE = "\x1b[2K\r"
@@ -86,24 +88,37 @@ def _supports_ansi() -> bool:
     return hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
 
 
-def _interactive_select_clients(all_clients: dict[str, tuple[str, str]]) -> list[str] | None:
+def _interactive_select_clients(
+    all_clients: dict[str, tuple[str, str]],
+    *,
+    action: str = "install",
+) -> list[str] | None:
     """Arrow-key + space TUI checkbox to pick which MCP clients to configure.
 
-    Returns None  -- stdin not a TTY (fall back to install-all).
+    Returns None  -- stdin or stdout not a TTY (fall back to install-all).
     Returns []    -- user aborted (ESC / q) or confirmed with nothing selected.
     Returns [str] -- list of client names chosen by the user.
     """
-    if not sys.stdin.isatty():
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
         return None
 
     read_key = _read_key_windows if sys.platform == "win32" else _read_key_unix
     use_ansi = _supports_ansi()
 
     names = list(all_clients)
-    detected = {name for name, (config_dir, _) in all_clients.items() if os.path.exists(config_dir)}
+    detected = {
+        name
+        for name, (config_dir, config_file) in all_clients.items()
+        if is_client_detected(name, config_dir, config_file)
+    }
     selected: set[int] = {i for i, n in enumerate(names) if n in detected}
     cursor = 0
     n = len(names)
+    prompt = {
+        "install": "  Select MCP clients to install wireshark-mcp into:",
+        "update": "  Select MCP clients to update wireshark-mcp in:",
+        "uninstall": "  Select MCP clients to uninstall wireshark-mcp from:",
+    }.get(action, f"  Select MCP clients for {action}:")
 
     def _c(code: str, text: str) -> str:
         return f"{code}{text}{_ANSI_RESET}" if use_ansi else text
@@ -111,7 +126,7 @@ def _interactive_select_clients(all_clients: dict[str, tuple[str, str]]) -> list
     def _render(first: bool = False) -> int:
         header = [
             "",
-            "  Select MCP clients to install wireshark-mcp into:",
+            prompt,
             _c(_ANSI_DIM, "  ↑/↓ move   Space toggle   a select-all   n clear   Enter confirm   q quit"),
             "",
         ]

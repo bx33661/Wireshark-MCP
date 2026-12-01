@@ -27,7 +27,7 @@ def resolve_case_store(client: TSharkClient) -> CaseStore | str:
     configured = os.environ.get(CASE_DIR_ENV, "").strip()
     allowed = getattr(client, "_allowed_dirs", None)
     if configured:
-        validation = client._validate_output_path(configured)
+        validation = client._validate_output_dir(configured)
         if not validation["success"]:
             return error_response(validation["error"]["message"], error_type=validation["error"]["type"])
         return CaseStore(Path(configured).resolve())
@@ -37,11 +37,13 @@ def resolve_case_store(client: TSharkClient) -> CaseStore | str:
             f"{CASE_DIR_ENV}) so cases can be stored under an allowed root.",
             error_type="PermissionDenied",
         )
-    # A read-only evidence mount listed first (e.g. /captures,/results in the
-    # container) must not swallow case writes; fall back to the first root so the
-    # write error still names a real path.
-    root = next((Path(d) for d in allowed if os.access(d, os.W_OK)), Path(allowed[0]))
-    return CaseStore(root / DEFAULT_CASE_SUBDIR)
+    # Prefer roots os.access marks writable first without touching disk during
+    # read-only queries; actual writes fall back across remaining roots if an
+    # ACL or read-only filesystem rejects the first candidate (e.g. Windows).
+    preferred = [Path(d) / DEFAULT_CASE_SUBDIR for d in allowed if os.access(d, os.W_OK)]
+    fallback = [Path(d) / DEFAULT_CASE_SUBDIR for d in allowed if not os.access(d, os.W_OK)]
+    candidates = preferred + fallback
+    return CaseStore(candidates[0], fallback_roots=candidates[1:])
 
 
 def register_case_tools(mcp: MCPServer, client: TSharkClient) -> None:
@@ -80,7 +82,7 @@ def register_case_tools(mcp: MCPServer, client: TSharkClient) -> None:
                 return error_response(f"{action} needs case_id", error_type="InvalidParameter")
             scope = {"case_id": case_id}
             if action == "record":
-                return envelope_response(store.record(case_id, text), scope=scope)
+                return envelope_response(store.record(case_id, text, tool=target.strip()), scope=scope)
             if action == "verdict":
                 # text is "<verdict>" or "<verdict>: <note>", keeping the schema to one free-text field.
                 verdict, _, note = text.partition(":")
@@ -106,3 +108,5 @@ def register_case_tools(mcp: MCPServer, client: TSharkClient) -> None:
             return json.dumps(store.load(case_id), ensure_ascii=False, indent=2)
         except CaseError as exc:
             return error_response(str(exc), error_type="InvalidParameter")
+        except OSError as exc:
+            return error_response(f"Case storage failed: {exc.strerror or exc}", error_type="IOError")

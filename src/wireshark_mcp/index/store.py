@@ -52,8 +52,12 @@ MIN_INDEX_TIMEOUT = 30
 MAX_INDEX_TIMEOUT = 7200
 MAX_EXPORT_BYTES = 16 * 1024**3
 QUERY_MEMORY_LIMIT = "2GB"
+QUERY_MAX_TEMP_SIZE = "2GB"
+MAX_SQL_STRING_CHARS = 65_536
+MAX_SQL_COLLECTION_ITEMS = 1_000
 
 _INVALID_FIELD_RE = re.compile(r"^\s+([A-Za-z0-9_.\-]+)\s*$", re.MULTILINE)
+_EXPORT_NAME_RE = re.compile(r"^[A-Za-z0-9_+-][A-Za-z0-9_.+-]{0,127}$")
 
 
 def resolve_index_dir() -> Path:
@@ -91,18 +95,77 @@ def _sandbox_config() -> dict[str, Any]:
     }
 
 
-def _json_value(value: Any) -> Any:
-    if value is None or isinstance(value, (bool, int, str)):
+def _bounded_json_value(value: Any, state: dict[str, bool] | None = None) -> Any:
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, str):
+        if len(value) > MAX_SQL_STRING_CHARS:
+            if state is not None:
+                state["clipped"] = True
+            return value[:MAX_SQL_STRING_CHARS]
         return value
     if isinstance(value, float):
         return value if math.isfinite(value) else str(value)
     if isinstance(value, Decimal):
         return float(value)
     if isinstance(value, (list, tuple)):
-        return [_json_value(item) for item in value]
+        items = list(value)
+        if len(items) > MAX_SQL_COLLECTION_ITEMS:
+            if state is not None:
+                state["clipped"] = True
+            items = items[:MAX_SQL_COLLECTION_ITEMS]
+        return [_bounded_json_value(item, state) for item in items]
     if isinstance(value, dict):
-        return {str(key): _json_value(item) for key, item in value.items()}
-    return str(value)
+        entries = list(value.items())
+        if len(entries) > MAX_SQL_COLLECTION_ITEMS:
+            if state is not None:
+                state["clipped"] = True
+            entries = entries[:MAX_SQL_COLLECTION_ITEMS]
+        return {str(key): _bounded_json_value(item, state) for key, item in entries}
+    text = str(value)
+    if len(text) > MAX_SQL_STRING_CHARS:
+        if state is not None:
+            state["clipped"] = True
+        return text[:MAX_SQL_STRING_CHARS]
+    return text
+
+
+def _replace_with_retry(src: Path, dst: Path, attempts: int = 5) -> None:
+    """Replace ``dst`` with ``src``, retrying briefly on transient Windows locks."""
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+class _Deadline:
+    """Thread-safe interrupt timer for a DuckDB connection."""
+
+    def __init__(self, connection: Any, timeout: float) -> None:
+        self._connection = connection
+        self._lock = threading.Lock()
+        self._closed = False
+        self.timed_out = False
+        self._timer = threading.Timer(timeout, self._fire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _fire(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self.timed_out = True
+            with contextlib.suppress(Exception):
+                self._connection.interrupt()
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._timer.cancel()
 
 
 @dataclass(frozen=True)
@@ -145,26 +208,80 @@ def _count_lines(path: Path) -> int:
     return lines + (0 if last == b"\n" else 1)
 
 
-_FLOWS_SQL = """
+_PROTO_REV = "list_reverse(string_split(COALESCE(\"frame.protocols\", ''), ':'))"
+_IS_ICMP_ERROR = "regexp_matches(COALESCE(\"frame.protocols\", ''), '(^|:)icmpv?6?:.*(^|:)(tcp|udp)($|:)')"
+_PREFER_V6_INNER = (
+    "(COALESCE(\"ipv6.src\", '') <> '' AND (COALESCE(\"ip.src\", '') = '' OR "
+    f"(list_position({_PROTO_REV}, 'ipv6') > 0 AND (list_position({_PROTO_REV}, 'ip') = 0 "
+    f"OR list_position({_PROTO_REV}, 'ipv6') < list_position({_PROTO_REV}, 'ip')))))"
+)
+_PREFER_V6_OUTER = (
+    "(COALESCE(\"ipv6.src\", '') <> '' AND (COALESCE(\"ip.src\", '') = '' OR "
+    "position('ipv6' in COALESCE(\"frame.protocols\", '')) < position('ip' in COALESCE(\"frame.protocols\", ''))))"
+)
+_INNER_SRC_SQL = (
+    f"CASE WHEN {_IS_ICMP_ERROR} THEN "
+    f"(CASE WHEN {_PREFER_V6_OUTER} THEN NULLIF(split_part(\"ipv6.src\", ',', 1), '') ELSE NULLIF(split_part(\"ip.src\", ',', 1), '') END) "
+    f"WHEN {_PREFER_V6_INNER} THEN NULLIF(list_last(string_split(COALESCE(\"ipv6.src\", ''), ',')), '') "
+    "ELSE NULLIF(list_last(string_split(COALESCE(\"ip.src\", ''), ',')), '') END"
+)
+_INNER_DST_SQL = (
+    f"CASE WHEN {_IS_ICMP_ERROR} THEN "
+    f"(CASE WHEN {_PREFER_V6_OUTER} THEN NULLIF(split_part(\"ipv6.dst\", ',', 1), '') ELSE NULLIF(split_part(\"ip.dst\", ',', 1), '') END) "
+    f"WHEN {_PREFER_V6_INNER} THEN NULLIF(list_last(string_split(COALESCE(\"ipv6.dst\", ''), ',')), '') "
+    "ELSE NULLIF(list_last(string_split(COALESCE(\"ip.dst\", ''), ',')), '') END"
+)
+_TRANSPORT_SQL = (
+    f"CASE WHEN {_IS_ICMP_ERROR} THEN NULL "
+    "WHEN COALESCE(\"tcp.stream\", '') <> '' AND COALESCE(\"udp.stream\", '') <> '' THEN "
+    f"(CASE WHEN list_position({_PROTO_REV}, 'udp') > 0 AND (list_position({_PROTO_REV}, 'tcp') = 0 "
+    f"OR list_position({_PROTO_REV}, 'udp') < list_position({_PROTO_REV}, 'tcp')) THEN 'udp' ELSE 'tcp' END) "
+    "WHEN COALESCE(\"tcp.stream\", '') <> '' THEN 'tcp' "
+    "WHEN COALESCE(\"udp.stream\", '') <> '' THEN 'udp' END"
+)
+
+_FLOWS_SQL = f"""
 CREATE TABLE flows AS
-WITH base AS (
+WITH classified AS (
     SELECT
         TRY_CAST("frame.number" AS BIGINT) AS frame,
         TRY_CAST("frame.time_epoch" AS DOUBLE) AS epoch,
         TRY_CAST("frame.len" AS BIGINT) AS len,
-        COALESCE(NULLIF(split_part("ip.src", ',', 1), ''), NULLIF(split_part("ipv6.src", ',', 1), '')) AS src,
-        COALESCE(NULLIF(split_part("ip.dst", ',', 1), ''), NULLIF(split_part("ipv6.dst", ',', 1), '')) AS dst,
-        CASE WHEN COALESCE("tcp.stream", '') <> '' THEN 'tcp'
-             WHEN COALESCE("udp.stream", '') <> '' THEN 'udp' END AS transport,
-        TRY_CAST(split_part(COALESCE(NULLIF("tcp.stream", ''), "udp.stream"), ',', 1) AS BIGINT) AS stream,
-        TRY_CAST(split_part(COALESCE(NULLIF("tcp.srcport", ''), "udp.srcport"), ',', 1) AS INTEGER) AS sport,
-        TRY_CAST(split_part(COALESCE(NULLIF("tcp.dstport", ''), "udp.dstport"), ',', 1) AS INTEGER) AS dport,
-        TRY_CAST(split_part("tcp.len", ',', 1) AS BIGINT) AS tcp_len,
-        split_part("tcp.flags.syn", ',', 1) IN ('1', 'True') AS syn,
-        split_part("tcp.flags.ack", ',', 1) IN ('1', 'True') AS ack,
-        split_part("tcp.flags.reset", ',', 1) IN ('1', 'True') AS rst,
-        split_part("tcp.flags.fin", ',', 1) IN ('1', 'True') AS fin
+        {_IS_ICMP_ERROR} AS is_icmp_error,
+        {_INNER_SRC_SQL} AS src,
+        {_INNER_DST_SQL} AS dst,
+        {_TRANSPORT_SQL} AS transport,
+        "tcp.stream" AS tcp_stream,
+        "udp.stream" AS udp_stream,
+        "tcp.srcport" AS tcp_sport,
+        "udp.srcport" AS udp_sport,
+        "tcp.dstport" AS tcp_dport,
+        "udp.dstport" AS udp_dport,
+        "tcp.len" AS tcp_len_raw,
+        "tcp.flags.syn" AS syn_raw,
+        "tcp.flags.ack" AS ack_raw,
+        "tcp.flags.reset" AS rst_raw,
+        "tcp.flags.fin" AS fin_raw
     FROM packets
+),
+base AS (
+    SELECT
+        frame,
+        epoch,
+        len,
+        src,
+        dst,
+        transport,
+        TRY_CAST(list_last(string_split(COALESCE(CASE WHEN transport = 'tcp' THEN tcp_stream ELSE udp_stream END, ''), ',')) AS BIGINT) AS stream,
+        TRY_CAST(list_last(string_split(COALESCE(CASE WHEN transport = 'tcp' THEN tcp_sport ELSE udp_sport END, ''), ',')) AS INTEGER) AS sport,
+        TRY_CAST(list_last(string_split(COALESCE(CASE WHEN transport = 'tcp' THEN tcp_dport ELSE udp_dport END, ''), ',')) AS INTEGER) AS dport,
+        CASE WHEN transport = 'tcp' THEN TRY_CAST(list_last(string_split(COALESCE(tcp_len_raw, ''), ',')) AS BIGINT) END AS tcp_len,
+        CASE WHEN transport = 'tcp' THEN list_last(string_split(COALESCE(syn_raw, ''), ',')) IN ('1', 'True') ELSE FALSE END AS syn,
+        CASE WHEN transport = 'tcp' THEN list_last(string_split(COALESCE(ack_raw, ''), ',')) IN ('1', 'True') ELSE FALSE END AS ack,
+        CASE WHEN transport = 'tcp' THEN list_last(string_split(COALESCE(rst_raw, ''), ',')) IN ('1', 'True') ELSE FALSE END AS rst,
+        CASE WHEN transport = 'tcp' THEN list_last(string_split(COALESCE(fin_raw, ''), ',')) IN ('1', 'True') ELSE FALSE END AS fin
+    FROM classified
+    WHERE NOT is_icmp_error AND transport IS NOT NULL
 )
 SELECT
     transport,
@@ -186,31 +303,40 @@ SELECT
     count(*) FILTER (WHERE rst) AS rst,
     count(*) FILTER (WHERE fin) AS fin
 FROM base
-WHERE transport IS NOT NULL AND stream IS NOT NULL
+WHERE stream IS NOT NULL
 GROUP BY transport, stream
-"""
+"""  # nosec B608
 
-_PKT_TYPED_COLUMNS = """
+_PKT_TYPED_COLUMNS = f"""
     TRY_CAST("frame.number" AS BIGINT) AS frame,
     TRY_CAST("frame.time_epoch" AS DOUBLE) AS epoch,
     TRY_CAST("frame.time_relative" AS DOUBLE) AS rel,
     TRY_CAST("frame.len" AS INTEGER) AS len,
-    COALESCE(NULLIF(split_part("ip.src", ',', 1), ''), NULLIF(split_part("ipv6.src", ',', 1), '')) AS src,
-    COALESCE(NULLIF(split_part("ip.dst", ',', 1), ''), NULLIF(split_part("ipv6.dst", ',', 1), '')) AS dst,
-    CASE WHEN COALESCE("tcp.stream", '') <> '' THEN 'tcp'
-         WHEN COALESCE("udp.stream", '') <> '' THEN 'udp' END AS transport,
-    TRY_CAST(split_part(COALESCE(NULLIF("tcp.stream", ''), "udp.stream"), ',', 1) AS BIGINT) AS stream,
-    TRY_CAST(split_part(COALESCE(NULLIF("tcp.srcport", ''), "udp.srcport"), ',', 1) AS INTEGER) AS sport,
-    TRY_CAST(split_part(COALESCE(NULLIF("tcp.dstport", ''), "udp.dstport"), ',', 1) AS INTEGER) AS dport,
+    {_INNER_SRC_SQL} AS src,
+    {_INNER_DST_SQL} AS dst,
+    {_TRANSPORT_SQL} AS transport,
+    TRY_CAST(list_last(string_split(COALESCE(CASE WHEN ({_TRANSPORT_SQL}) = 'tcp' THEN "tcp.stream" WHEN ({_TRANSPORT_SQL}) = 'udp' THEN "udp.stream" END, ''), ',')) AS BIGINT) AS stream,
+    TRY_CAST(list_last(string_split(COALESCE(CASE WHEN ({_TRANSPORT_SQL}) = 'tcp' THEN "tcp.srcport" WHEN ({_TRANSPORT_SQL}) = 'udp' THEN "udp.srcport" END, ''), ',')) AS INTEGER) AS sport,
+    TRY_CAST(list_last(string_split(COALESCE(CASE WHEN ({_TRANSPORT_SQL}) = 'tcp' THEN "tcp.dstport" WHEN ({_TRANSPORT_SQL}) = 'udp' THEN "udp.dstport" END, ''), ',')) AS INTEGER) AS dport,
 """
 
-# Stored in every index file (schema version 1).
+# Stored in every index file (schema version 2).
 _PKT_VIEW_SQL = f"CREATE VIEW pkt AS SELECT {_PKT_TYPED_COLUMNS} * FROM packets"  # nosec B608
 
 # The query-time view over the stacked captures puts capture_id first.
 _PKT_TEMP_VIEW_SQL = (
     f"CREATE TEMP VIEW pkt AS SELECT capture_id, {_PKT_TYPED_COLUMNS} * EXCLUDE (capture_id) FROM packets"  # nosec B608
 )
+
+
+def _unquote_sql(field: str) -> str:
+    quoted = _quote_ident(field)
+    return (
+        f"CASE WHEN {quoted} IS NULL THEN NULL "
+        f"WHEN len({quoted}) >= 2 AND left({quoted}, 1) = '\"' AND right({quoted}, 1) = '\"' "
+        f"THEN replace(substr({quoted}, 2, len({quoted}) - 2), '\"\"', '\"') "
+        f"ELSE {quoted} END AS {quoted}"
+    )
 
 
 def _load_index(tsv: Path, db_path: Path, fields: list[str], meta: dict[str, Any]) -> dict[str, Any]:
@@ -221,10 +347,23 @@ def _load_index(tsv: Path, db_path: Path, fields: list[str], meta: dict[str, Any
     columns = "{" + ", ".join("'" + field.replace("'", "''") + "': 'VARCHAR'" for field in fields) + "}"
     read_options = (
         "delim = '\t', header = true, quote = '', escape = '', auto_detect = false, "
-        "null_padding = true, ignore_errors = true, max_line_size = 16777216"
+        "null_padding = false, ignore_errors = true, max_line_size = 16777216"
     )
-    load_sql = f"CREATE TABLE packets AS SELECT * FROM read_csv(?, {read_options}, columns = {columns})"  # nosec B608
-    connection = duckdb.connect(str(db_path))
+    unquoted_cols = ", ".join(_unquote_sql(field) for field in fields)
+    frame_expr = (
+        'CASE WHEN "frame.number" IS NULL THEN NULL '
+        'WHEN len("frame.number") >= 2 AND left("frame.number", 1) = \'"\' AND right("frame.number", 1) = \'"\' '
+        'THEN replace(substr("frame.number", 2, len("frame.number") - 2), \'""\', \'"\') '
+        'ELSE "frame.number" END'
+    )
+    load_sql = (
+        f"CREATE TABLE packets AS SELECT {unquoted_cols} FROM read_csv(?, {read_options}, columns = {columns}) "  # nosec B608
+        f"WHERE TRY_CAST({frame_expr} AS UBIGINT) IS NOT NULL"
+    )
+    try:
+        connection = duckdb.connect(str(db_path))
+    except duckdb.Error as exc:
+        raise CaptureIndexError("ExecutionError", "Failed to create capture index", str(exc)) from exc
     try:
         connection.execute(load_sql, [str(tsv)])
         row = connection.execute("SELECT count(*) FROM packets").fetchone()
@@ -236,15 +375,27 @@ def _load_index(tsv: Path, db_path: Path, fields: list[str], meta: dict[str, Any
         protocols = sorted(
             str(token)
             for (token,) in connection.execute(
-                "SELECT DISTINCT unnest(string_split(\"frame.protocols\", ':')) FROM packets"
+                "SELECT DISTINCT unnest(string_split(COALESCE(\"frame.protocols\", ''), ':')) FROM packets"
             ).fetchall()
             if token
         )
+        str_fields = [
+            field for field in fields if INDEX_FIELDS.get(field, "string") == "string" and field != "frame.protocols"
+        ]
+        ambiguous_fields: list[str] = []
+        if str_fields and packets > 0:
+            checks = ", ".join(
+                f"bool_or(contains({_quote_ident(f)}, ',') OR contains({_quote_ident(f)}, '\\'))" for f in str_fields
+            )
+            flags = connection.execute(f"SELECT {checks} FROM packets").fetchone()  # nosec B608
+            if flags:
+                ambiguous_fields = [f for f, flag in zip(str_fields, flags, strict=True) if flag]
         meta = {
             **meta,
             "packets": packets,
             "flows": flows,
             "protocols": protocols,
+            "ambiguous_filter_fields": ambiguous_fields,
             "rejected_rows": max(exported_rows - packets, 0),
         }
         connection.execute("CREATE TABLE index_meta (key VARCHAR PRIMARY KEY, value VARCHAR)")
@@ -252,6 +403,8 @@ def _load_index(tsv: Path, db_path: Path, fields: list[str], meta: dict[str, Any
             "INSERT INTO index_meta VALUES (?, ?)", [(key, json.dumps(value)) for key, value in meta.items()]
         )
         connection.execute("CHECKPOINT")
+    except duckdb.Error as exc:
+        raise CaptureIndexError("ExecutionError", "Failed to load capture index", str(exc)) from exc
     finally:
         connection.close()
     return meta
@@ -265,6 +418,7 @@ class CaptureIndexStore:
         self._index_dir = index_dir or resolve_index_dir()
         self._build_timeout = build_timeout or resolve_index_timeout()
         self._locks: dict[Path, asyncio.Lock] = {}
+        self._file_lock = threading.Lock()
         self._version: str | None = None
         self._spill_dirs: dict[int, Path] = {}
 
@@ -296,7 +450,7 @@ class CaptureIndexStore:
 
     def describe(self, pcap_file: str) -> tuple[Path, dict[str, Any] | None, str]:
         """Return (capture path, metadata or None, state) without validating access."""
-        capture = Path(pcap_file).resolve()
+        capture = Path(pcap_file).expanduser().resolve()
         path = self.index_path(capture)
         if not path.exists():
             return capture, None, "missing"
@@ -339,7 +493,7 @@ class CaptureIndexStore:
             error = validation.get("error") or {}
             raise CaptureIndexError(error.get("type", "InvalidParameter"), error.get("message", "Invalid capture"))
 
-        capture = Path(pcap_file).resolve()
+        capture = Path(pcap_file).expanduser().resolve()
         lock = self._locks.setdefault(capture, asyncio.Lock())
         async with lock:
             if not force:
@@ -388,6 +542,8 @@ class CaptureIndexStore:
                     "ExecutionError", "Capture changed while it was being indexed; rebuild the index"
                 )
 
+            export_stderr = str(exported.get("stderr") or "")
+            capture_truncated = bool(exported.get("short_read"))
             meta: dict[str, Any] = {
                 "schema_version": SCHEMA_VERSION,
                 "capture_path": str(capture),
@@ -396,6 +552,8 @@ class CaptureIndexStore:
                 "capture_sha256": sha256,
                 "fields": fields,
                 "fields_unavailable": dropped,
+                "capture_truncated": capture_truncated,
+                **({"export_stderr": export_stderr} if capture_truncated else {}),
                 "tshark": await self._tshark_version(),
                 "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "export_seconds": round(export_seconds, 3),
@@ -406,7 +564,8 @@ class CaptureIndexStore:
             load_seconds = round(time.monotonic() - load_started, 3)
             meta["load_seconds"] = load_seconds
             final = self.index_path(capture)
-            os.replace(temp_db, final)
+            with self._file_lock:
+                _replace_with_retry(temp_db, final)
             meta["index_bytes"] = final.stat().st_size
             return meta
         finally:
@@ -424,11 +583,12 @@ class CaptureIndexStore:
         return output.strip().splitlines()[0] if ok and output.strip() else "unknown"
 
     def drop(self, pcap_file: str) -> bool:
-        path = self.index_path(Path(pcap_file).resolve())
-        if not path.exists():
-            return False
-        path.unlink()
-        return True
+        path = self.index_path(Path(pcap_file).expanduser().resolve())
+        with self._file_lock:
+            if not path.exists():
+                return False
+            path.unlink(missing_ok=True)
+            return True
 
     # ── queries ──────────────────────────────────────────────────────────
     def _connect(self, handles: Sequence[IndexHandle], *, sandbox: bool = True, ordered: bool = True) -> Any:
@@ -450,6 +610,7 @@ class CaptureIndexStore:
         self._spill_dirs[id(connection)] = spill
         try:
             connection.execute(f"SET temp_directory = {_sql_string(str(spill))}")
+            connection.execute(f"SET max_temp_directory_size = {_sql_string(QUERY_MAX_TEMP_SIZE)}")
             if not ordered:
                 connection.execute("SET preserve_insertion_order = false")
             packets, flows, captures = [], [], []
@@ -483,11 +644,8 @@ class CaptureIndexStore:
             shutil.rmtree(spill, ignore_errors=True)
 
     @staticmethod
-    def _with_deadline(connection: Any, timeout: float) -> threading.Timer:
-        timer = threading.Timer(timeout, connection.interrupt)
-        timer.daemon = True
-        timer.start()
-        return timer
+    def _with_deadline(connection: Any, timeout: float) -> _Deadline:
+        return _Deadline(connection, timeout)
 
     def fetch(
         self, handles: Sequence[IndexHandle], sql: str, params: list[Any] | None = None, *, timeout: float
@@ -495,17 +653,21 @@ class CaptureIndexStore:
         """Run server-built SQL over ``handles`` and return every row."""
         import duckdb
 
-        connection = self._connect(handles, ordered=False)
-        timer = self._with_deadline(connection, timeout)
+        connection: Any = None
+        deadline: _Deadline | None = None
         try:
+            connection = self._connect(handles, ordered=False)
+            deadline = self._with_deadline(connection, timeout)
             return list(connection.execute(sql, params or []).fetchall())
         except duckdb.Error as exc:
-            if timer.finished.is_set():
+            if (deadline is not None and deadline.timed_out) or "interrupt" in str(exc).lower():
                 raise CaptureIndexError("TimeoutError", f"Index query timed out after {timeout} seconds") from exc
             raise CaptureIndexError("QueryError", "Index query failed", str(exc)) from exc
         finally:
-            timer.cancel()
-            self._close(connection)
+            if deadline is not None:
+                deadline.cancel()
+            if connection is not None:
+                self._close(connection)
 
     def export_parquet(
         self, handles: Sequence[IndexHandle], where_sql: str, params: list[Any], name: str, *, timeout: float
@@ -515,14 +677,23 @@ class CaptureIndexStore:
         Only server-built SQL runs here: this connection keeps file access so
         COPY can write, which is why it never sees caller SQL.
         """
+        import duckdb
+
+        if not _EXPORT_NAME_RE.fullmatch(name) or name in {".", ".."}:
+            raise CaptureIndexError("InvalidParameter", f"Invalid export name: {name!r}")
         exports = self._index_dir / "exports"
         exports.mkdir(parents=True, exist_ok=True, mode=0o700)
+        exports_resolved = exports.resolve()
         final = exports / name
+        if final.resolve().parent != exports_resolved:
+            raise CaptureIndexError("InvalidParameter", "Export path must stay inside the exports directory")
         work = exports / f".{name}-{uuid.uuid4().hex}"
         work.mkdir(mode=0o700)
-        connection = self._connect(handles, sandbox=False)
-        timer = self._with_deadline(connection, timeout)
+        connection: Any = None
+        deadline: _Deadline | None = None
         try:
+            connection = self._connect(handles, sandbox=False)
+            deadline = self._with_deadline(connection, timeout)
             selected = f"SELECT * FROM pkt WHERE {where_sql}"  # nosec B608
             # Insertion order is preserved, so packets come out by capture, then frame, without a sort.
             statements = {
@@ -546,18 +717,28 @@ class CaptureIndexStore:
                     "rows": int(written[0]) if written else 0,
                     "bytes": target.stat().st_size,
                 }
-        except Exception as exc:
-            shutil.rmtree(work, ignore_errors=True)
-            if timer.finished.is_set():
-                raise CaptureIndexError("TimeoutError", f"Parquet export timed out after {timeout} seconds") from exc
-            raise
-        finally:
-            timer.cancel()
+            if deadline is not None:
+                deadline.cancel()
+                deadline = None
             self._close(connection)
-        if final.exists():
-            shutil.rmtree(final)
-        os.replace(work, final)
-        return {"directory": str(final), "files": files}
+            connection = None
+            with self._file_lock:
+                if final.is_symlink():
+                    final.unlink()
+                elif final.exists():
+                    shutil.rmtree(final)
+                _replace_with_retry(work, final)
+            return {"directory": str(final), "files": files}
+        except duckdb.Error as exc:
+            if (deadline is not None and deadline.timed_out) or "interrupt" in str(exc).lower():
+                raise CaptureIndexError("TimeoutError", f"Parquet export timed out after {timeout} seconds") from exc
+            raise CaptureIndexError("QueryError", "Parquet export failed", str(exc)) from exc
+        finally:
+            if deadline is not None:
+                deadline.cancel()
+            if connection is not None:
+                self._close(connection)
+            shutil.rmtree(work, ignore_errors=True)
 
     def stream_rows(
         self,
@@ -571,13 +752,17 @@ class CaptureIndexStore:
         timeout: float,
     ) -> dict[str, Any]:
         """Feed matching rows (tshark text, '' for absent) to ``consumer`` in capture order."""
+        import duckdb
+
         select = ", ".join(f"COALESCE({_quote_ident(field)}, '')" for field in fields)
         # Identifiers are quoted and where_sql comes from filter_sql with bound params.
         sql = f"SELECT {select} FROM packets WHERE {where_sql}"  # nosec B608
-        connection = self._connect([handle])
-        timer = self._with_deadline(connection, timeout)
+        connection: Any = None
+        deadline: _Deadline | None = None
         rows = 0
         try:
+            connection = self._connect([handle])
+            deadline = self._with_deadline(connection, timeout)
             cursor = connection.execute(sql, params)
             while batch := cursor.fetchmany(8192):
                 for row in batch:
@@ -592,26 +777,32 @@ class CaptureIndexStore:
                         }
                     consumer(list(row))
                     rows += 1
-        except Exception as exc:
-            if timer.finished.is_set() or "interrupt" in str(exc).lower():
+        except duckdb.Error as exc:
+            if (deadline is not None and deadline.timed_out) or "interrupt" in str(exc).lower():
                 return {
                     "success": False,
                     "rows": rows,
                     "error": {"type": "TimeoutError", "message": f"Index query timed out after {timeout} seconds"},
                 }
-            raise
+            raise CaptureIndexError("QueryError", "Index query failed", str(exc)) from exc
         finally:
-            timer.cancel()
-            self._close(connection)
+            if deadline is not None:
+                deadline.cancel()
+            if connection is not None:
+                self._close(connection)
         return {"success": True, "rows": rows}
 
     def run_sql(self, handles: Sequence[IndexHandle], sql: str, *, max_rows: int, timeout: float) -> dict[str, Any]:
         """Run one read-only SELECT inside the sandbox."""
-        connection = self._connect(handles)
-        timer: threading.Timer | None = None
-        try:
-            import duckdb
+        import duckdb
 
+        connection: Any = None
+        deadline: _Deadline | None = None
+        try:
+            try:
+                connection = self._connect(handles)
+            except duckdb.Error as exc:
+                raise CaptureIndexError("QueryError", "Index query failed", str(exc)) from exc
             try:
                 statements = connection.extract_statements(sql)
             except duckdb.Error as exc:
@@ -620,24 +811,27 @@ class CaptureIndexStore:
                 raise CaptureIndexError("InvalidParameter", "Provide exactly one SQL statement")
             if statements[0].type != duckdb.StatementType.SELECT:
                 raise CaptureIndexError("InvalidParameter", "Only SELECT queries are allowed against the capture index")
-            timer = self._with_deadline(connection, timeout)
+            deadline = self._with_deadline(connection, timeout)
             started = time.monotonic()
             try:
                 cursor = connection.execute(sql)
                 columns = [column[0] for column in cursor.description or []]
                 fetched = cursor.fetchmany(max_rows + 1)
             except duckdb.Error as exc:
-                if timer.finished.is_set():
+                if deadline.timed_out or "interrupt" in str(exc).lower():
                     raise CaptureIndexError("TimeoutError", f"Index query timed out after {timeout} seconds") from exc
                 raise CaptureIndexError("QueryError", "SQL query failed", str(exc)) from exc
+            clip_state = {"clipped": False}
+            bounded_rows = [[_bounded_json_value(value, clip_state) for value in row] for row in fetched[:max_rows]]
             return {
                 "columns": columns,
-                "rows": [[_json_value(value) for value in row] for row in fetched[:max_rows]],
+                "rows": bounded_rows,
                 "row_count": min(len(fetched), max_rows),
-                "truncated": len(fetched) > max_rows,
+                "truncated": (len(fetched) > max_rows) or clip_state["clipped"],
                 "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
             }
         finally:
-            if timer is not None:
-                timer.cancel()
-            self._close(connection)
+            if deadline is not None:
+                deadline.cancel()
+            if connection is not None:
+                self._close(connection)

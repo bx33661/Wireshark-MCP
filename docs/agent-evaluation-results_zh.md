@@ -2,7 +2,7 @@
 
 本页公布 [Agent 评测矩阵](agent-evaluation_zh.md) 的首批完整结果：20 个场景 × 3 条分析路径 × 3 次，用 `claude-haiku-5-5` 采集了两轮。它衡量 Agent 回答流量分析问题的正确率（证据必须是采集器真实看到的），以及为此付出的成本。
 
-**简要结论：** 带 `wireshark-mcp` skill 的 MCP 通过 120 格中的 87 格（73%），不带 skill 的 MCP 通过 78 格（65%），原生 tshark 加 CLI skill 通过 68 格（57%）。两轮的排序相同。skill 的收益几乎都在安全类场景。CLI 路径 Token 最省。
+**简要结论：** 带 `wireshark-traffic-analysis` skill 的 MCP 通过 120 格中的 87 格（73%），不带 skill 的 MCP 通过 78 格（65%），原生 tshark 加 CLI skill 通过 68 格（57%）。两轮的排序相同。skill 的收益几乎都在安全类场景。CLI 路径 Token 最省。
 
 这是一个小模型的结果，不代表所有模型或客户端都会这样。
 
@@ -12,7 +12,7 @@
 |---|---|
 | 模型 | `claude-haiku-5-5`，Claude Code `-p`，默认推理档位 |
 | 隔离 | 每格一个全新进程；无用户设置、hooks、其他 MCP 服务器或 skill（`--setting-sources "" --strict-mcp-config --disable-slash-commands --no-session-persistence`） |
-| 路径 | `without-skill`：MCP `full` profile。`with-skill`：MCP `full` profile，并可读取复制出的 `wireshark-mcp` skill。`tshark-cli`：只能用 `tshark` 和 `capinfos`，加 `tshark-cli-analysis` skill |
+| 路径 | `without-skill`：MCP `full` profile。`with-skill`：MCP `full` profile，并可读取复制出的 `wireshark-traffic-analysis` skill。`tshark-cli`：只能用 `tshark` 和 `capinfos`，加 `tshark-cli-analysis` skill |
 | 引擎 | Linux x86_64 上的 TShark 4.2.2 |
 | 预算 | 每格 900 秒，Claude Code 默认轮数上限 |
 | 采集器 | [`scripts/agent_eval_harness.py`](../scripts/agent_eval_harness.py)；所有查询都经采集器执行，轨迹不由 Agent 自己写 |

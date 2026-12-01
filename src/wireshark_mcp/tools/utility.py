@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import glob
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .envelope import normalize_tool_result, parse_tool_result, success_response
+from .envelope import error_response, normalize_tool_result, parse_tool_result, success_response
 
 if TYPE_CHECKING:
     from mcp.server import MCPServer
@@ -19,7 +21,7 @@ def register_utility_tools(mcp: MCPServer, client: TSharkClient) -> None:
     # ── Suite Capabilities ──────────────────────────────────────────────
     @mcp.tool()
     async def wireshark_get_capabilities() -> str:
-        """Get Wireshark suite capabilities for this MCP server instance (available tools and versions)."""
+        """List available Wireshark suite tools and versions."""
         return normalize_tool_result(await client.check_capabilities())
 
     # ── File Operations ────────────────────────────────────────────────
@@ -43,7 +45,7 @@ def register_utility_tools(mcp: MCPServer, client: TSharkClient) -> None:
         timestamp_format: str = "",
         ascii_mode: bool = False,
     ) -> str:
-        """Convert ASCII or hex dump into a capture file using text2pcap. encapsulation: link-layer type (default: ether)."""
+        """Convert ASCII or hex dump to a capture via text2pcap (encapsulation: link-layer type)."""
         return normalize_tool_result(
             await client.text2pcap_import(input_text_file, output_file, encapsulation, timestamp_format, ascii_mode)
         )
@@ -64,6 +66,11 @@ def register_utility_tools(mcp: MCPServer, client: TSharkClient) -> None:
         ring_buffer: str = "",
     ) -> str:
         """Capture live network traffic. capture_filter: BPF syntax. ring_buffer: "filesize:1024,files:5"."""
+        if duration_seconds <= 0 and packet_count <= 0:
+            return error_response(
+                "Provide a positive duration_seconds or packet_count for live capture",
+                error_type="InvalidParameter",
+            )
         res = await client.capture_packets(
             interface, output_file, duration_seconds, packet_count, capture_filter, ring_buffer=ring_buffer
         )
@@ -72,14 +79,25 @@ def register_utility_tools(mcp: MCPServer, client: TSharkClient) -> None:
         if not wrapped["success"]:
             return normalize_tool_result(wrapped)
 
-        if os.path.exists(output_file):
+        expanded_out = os.path.expanduser(output_file)
+        if os.path.exists(expanded_out):
             return success_response(f"Capture saved to {output_file}\n{wrapped['data']}")
+
+        if ring_buffer:
+            out_path = Path(expanded_out)
+            pattern = f"{glob.escape(out_path.stem)}_*{glob.escape(out_path.suffix)}"
+            ring_files = sorted(out_path.parent.glob(pattern))
+            if ring_files:
+                file_list = "\n".join(f"  - {p}" for p in ring_files)
+                return success_response(
+                    f"Ring-buffer capture saved ({len(ring_files)} file(s)):\n{file_list}\n{wrapped['data']}"
+                )
 
         return success_response(f"Capture completed but file not found:\n{wrapped['data']}")
 
     @mcp.tool()
     async def wireshark_filter_save(input_file: str, output_file: str, display_filter: str) -> str:
-        """Filter packets from a pcap and save to a new file using a Wireshark display filter."""
+        """Save packets matching display_filter to output_file."""
         return normalize_tool_result(await client.filter_and_save(input_file, output_file, display_filter))
 
     # ── Editcap Operations ─────────────────────────────────────────────
@@ -107,10 +125,10 @@ def register_utility_tools(mcp: MCPServer, client: TSharkClient) -> None:
 
     @mcp.tool()
     async def wireshark_editcap_time_shift(input_file: str, output_file: str, seconds: float) -> str:
-        """Adjust all packet timestamps by a positive or negative offset in seconds."""
+        """Shift packet timestamps by a relative offset in seconds."""
         return normalize_tool_result(await client.editcap_time_shift(input_file, output_file, seconds))
 
     @mcp.tool()
     async def wireshark_editcap_deduplicate(input_file: str, output_file: str, duplicate_window: int = 5) -> str:
-        """Remove duplicate packets within a sliding window (default: 5 packets)."""
+        """Remove duplicate packets within a sliding packet window."""
         return normalize_tool_result(await client.editcap_deduplicate(input_file, output_file, duplicate_window))

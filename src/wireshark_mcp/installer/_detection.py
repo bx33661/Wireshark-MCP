@@ -5,14 +5,49 @@ from __future__ import annotations
 import ntpath
 import os
 import posixpath
-import shutil
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import types
 
-from ..toolchain import WIRESHARK_TOOL_ENV_VARS
+from ..toolchain import (
+    WIRESHARK_TOOL_ENV_VARS,
+    find_wireshark_tool_path,
+    iter_wireshark_search_dirs,
+    join_platform_path,
+)
+
+
+def _same_path(a: str, b: str) -> bool:
+    """Compare paths after resolving symlinks and host case rules."""
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def _venv_python_path(venv: str) -> str:
+    """Return the expected interpreter path inside a virtual environment."""
+    if sys.platform == "win32":
+        return os.path.join(venv, "Scripts", "python.exe")
+    return os.path.join(venv, "bin", "python3")
+
+
+def _pythonpath_hosts_package(pythonpath: str) -> bool:
+    """Return True if PYTHONPATH resolves wireshark_mcp outside the active prefix."""
+    try:
+        import wireshark_mcp
+    except Exception:
+        return False
+    pkg_file = getattr(wireshark_mcp, "__file__", None)
+    if not pkg_file:
+        return False
+    resolved_pkg = Path(os.path.realpath(pkg_file))
+    if resolved_pkg.is_relative_to(Path(os.path.realpath(sys.prefix))):
+        return False
+    for raw_entry in pythonpath.split(os.pathsep):
+        if raw_entry and resolved_pkg.is_relative_to(Path(os.path.realpath(raw_entry))):
+            return True
+    return False
 
 
 def _get_python_executable() -> str:
@@ -24,10 +59,7 @@ def _get_python_executable() -> str:
         return sys.executable
     venv = os.environ.get("VIRTUAL_ENV")
     if venv:
-        if sys.platform == "win32":
-            python = os.path.join(venv, "Scripts", "python.exe")
-        else:
-            python = os.path.join(venv, "bin", "python3")
+        python = _venv_python_path(venv)
         if os.path.exists(python):
             return python
 
@@ -46,18 +78,30 @@ def _get_python_executable() -> str:
 
 
 def _collect_python_env() -> dict[str, str]:
-    """Collect Python-related environment variables for MCP clients."""
+    """Collect Python-related environment variables scoped to the resolved interpreter."""
     env: dict[str, str] = {}
-    for var in (
-        "PYTHONHOME",
-        "PYTHONPATH",
-        "PYTHONSAFEPATH",
-        "PYTHONPLATLIBDIR",
-        "PYTHONPYCACHEPREFIX",
-        "PYTHONNOUSERSITE",
-        "PYTHONUSERBASE",
-        "VIRTUAL_ENV",
-    ):
+    in_isolated_venv = sys.prefix != sys.base_prefix and os.path.isfile(sys.executable)
+    venv = os.environ.get("VIRTUAL_ENV", "")
+    venv_selected = bool(not in_isolated_venv and venv and os.path.exists(_venv_python_path(venv)))
+
+    if venv and (_same_path(venv, sys.prefix) if in_isolated_venv else (venv_selected or _same_path(venv, sys.prefix))):
+        env["VIRTUAL_ENV"] = venv
+
+    pythonhome = os.environ.get("PYTHONHOME")
+    if pythonhome and not in_isolated_venv and not venv_selected and _same_path(pythonhome, sys.base_prefix):
+        env["PYTHONHOME"] = pythonhome
+
+    pythonpath = os.environ.get("PYTHONPATH")
+    if pythonpath and _pythonpath_hosts_package(pythonpath):
+        env["PYTHONPATH"] = pythonpath
+
+    if not in_isolated_venv and not venv_selected:
+        for var in ("PYTHONPLATLIBDIR", "PYTHONUSERBASE"):
+            value = os.environ.get(var)
+            if value:
+                env[var] = value
+
+    for var in ("PYTHONSAFEPATH", "PYTHONPYCACHEPREFIX", "PYTHONNOUSERSITE"):
         value = os.environ.get(var)
         if value:
             env[var] = value
@@ -95,8 +139,7 @@ def _get_path_module(platform: str | None = None) -> types.ModuleType:
 
 def _join_path(*parts: str, platform: str | None = None) -> str:
     """Join paths using separators for the target platform."""
-    path_mod = _get_path_module(platform)
-    return str(path_mod.normpath(path_mod.join(*parts)))
+    return join_platform_path(*parts, platform=platform or sys.platform)
 
 
 def _get_linux_config_home(home: str | None = None) -> str:
@@ -106,66 +149,12 @@ def _get_linux_config_home(home: str | None = None) -> str:
 
 def _iter_wireshark_search_dirs() -> list[str]:
     """Return common install directories for Wireshark CLI tools."""
-    home = os.path.expanduser("~")
-
-    if sys.platform == "win32":
-        local_appdata = os.environ.get("LOCALAPPDATA") or _join_path(home, "AppData", "Local", platform="win32")
-        roots = [
-            os.environ.get("PROGRAMFILES"),
-            os.environ.get("PROGRAMFILES(X86)"),
-            _join_path(local_appdata, "Programs", platform="win32"),
-        ]
-        return [_join_path(root, "Wireshark", platform="win32") for root in roots if root]
-
-    if sys.platform == "darwin":
-        return [
-            "/Applications/Wireshark.app/Contents/MacOS",
-            "/Applications/Wireshark.app/Contents/Helpers",
-            _join_path(home, "Applications", "Wireshark.app", "Contents", "MacOS"),
-            _join_path(home, "Applications", "Wireshark.app", "Contents", "Helpers"),
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-        ]
-
-    return [
-        "/usr/bin",
-        "/usr/local/bin",
-        "/snap/bin",
-        "/opt/homebrew/bin",
-        "/home/linuxbrew/.linuxbrew/bin",
-    ]
+    return iter_wireshark_search_dirs(platform=sys.platform, home=os.path.expanduser("~"), env=os.environ)
 
 
 def _find_wireshark_tool_path(tool_name: str) -> str | None:
     """Find a Wireshark CLI tool using env overrides, PATH, and common install locations."""
-    env_var = WIRESHARK_TOOL_ENV_VARS[tool_name]
-    candidates: list[str] = []
-
-    env_value = os.environ.get(env_var)
-    if env_value:
-        candidates.append(env_value)
-
-    try:
-        resolved = shutil.which(tool_name)
-    except AttributeError:
-        resolved = None
-    if resolved:
-        candidates.append(resolved)
-
-    executable_name = f"{tool_name}.exe" if sys.platform == "win32" else tool_name
-    for directory in _iter_wireshark_search_dirs():
-        candidates.append(_join_path(directory, executable_name, platform=sys.platform))
-
-    seen: set[str] = set()
-    for candidate in candidates:
-        normalized = os.path.normcase(os.path.normpath(candidate))
-        if normalized in seen:
-            continue
-        seen.add(normalized)
-        if os.path.isfile(candidate):
-            return candidate
-
-    return None
+    return find_wireshark_tool_path(tool_name, platform=sys.platform, home=os.path.expanduser("~"), env=os.environ)
 
 
 def _detect_wireshark_tool_paths() -> dict[str, str | None]:

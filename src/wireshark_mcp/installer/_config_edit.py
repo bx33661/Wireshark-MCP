@@ -8,8 +8,91 @@ from typing import Any
 import tomlkit
 from tomlkit.exceptions import ParseError
 
-from ._clients import _OPENCODE_STYLE_CLIENTS, _SPECIAL_JSON_STRUCTURES
+from ._clients import _JSONC_CLIENTS, _OPENCODE_STYLE_CLIENTS, _SPECIAL_JSON_STRUCTURES
 from ._config_gen import SERVER_NAME, _generate_opencode_config, generate_mcp_config
+
+
+def _strip_jsonc(content: str) -> str:
+    """Strip // comments, /* ... */ comments, and trailing commas outside JSON strings."""
+    no_comments: list[str] = []
+    i = 0
+    n = len(content)
+    in_string = False
+    escape = False
+    while i < n:
+        ch = content[i]
+        if in_string:
+            no_comments.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            no_comments.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = content[i + 1]
+            if nxt == "/":
+                newline = content.find("\n", i + 2)
+                if newline == -1:
+                    break
+                i = newline
+                continue
+            if nxt == "*":
+                end = content.find("*/", i + 2)
+                if end == -1:
+                    raise ValueError("unterminated JSONC block comment")
+                no_comments.append(" ")
+                i = end + 2
+                continue
+        no_comments.append(ch)
+        i += 1
+
+    cleaned = "".join(no_comments)
+    out: list[str] = []
+    in_string = False
+    escape = False
+    m = len(cleaned)
+    for idx, ch in enumerate(cleaned):
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            continue
+        if ch == ",":
+            look = idx + 1
+            while look < m and cleaned[look] in " \t\r\n":
+                look += 1
+            if look < m and cleaned[look] in "}]":
+                continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _parse_json_object(content: str, *, allow_jsonc: bool = False) -> dict[str, Any]:
+    """Parse JSON (or JSONC for supported clients) into a root dictionary."""
+    try:
+        text = _strip_jsonc(content) if allow_jsonc else content
+        data = json.loads(text) if text.strip() else {}
+    except ValueError as exc:
+        raise ValueError("malformed JSON configuration; existing configuration left unchanged") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Expected an object at the configuration root")
+    return data
 
 
 def server_path(client: str, *, scope: str = "global", toml: bool = False) -> tuple[str, ...]:
@@ -41,15 +124,7 @@ def parse_toml(content: str) -> tomlkit.TOMLDocument:
 
 
 def has_entry(content: str, client: str, *, scope: str = "global", toml: bool = False) -> bool:
-    if toml:
-        data = parse_toml(content).unwrap()
-    else:
-        try:
-            data = json.loads(content) if content.strip() else {}
-        except ValueError as exc:
-            raise ValueError("malformed JSON configuration; existing configuration left unchanged") from exc
-        if not isinstance(data, dict):
-            raise ValueError("Expected an object at the configuration root")
+    data = parse_toml(content).unwrap() if toml else _parse_json_object(content, allow_jsonc=client in _JSONC_CLIENTS)
     return SERVER_NAME in server_map(data, client, scope=scope, toml=toml)
 
 
@@ -79,12 +154,7 @@ def render_update(content: str, client: str, *, action: str, scope: str = "globa
     if document is not None:
         data = document.unwrap()
     else:
-        try:
-            data = json.loads(content) if content.strip() else {}
-        except ValueError as exc:
-            raise ValueError("malformed JSON configuration; existing configuration left unchanged") from exc
-        if not isinstance(data, dict):
-            raise ValueError("Expected an object at the configuration root")
+        data = _parse_json_object(content, allow_jsonc=client in _JSONC_CLIENTS)
     servers = server_map(data, client, scope=scope, toml=toml)
     present = SERVER_NAME in servers
     if action in {"update", "uninstall"} and not present:

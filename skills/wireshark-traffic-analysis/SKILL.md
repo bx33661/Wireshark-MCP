@@ -19,8 +19,9 @@ For an unfamiliar capture, `wireshark_open_file` obtains metadata and protocol r
 
 | User need | First useful operation | Follow-up only if needed |
 |---|---|---|
-| Unknown capture | `wireshark_quick_analysis` | Fill gaps with endpoints, conversations, or aggregation; do not repeat every overview component |
-| Count, distribution, top hosts, timeline | `wireshark_aggregate` with the relevant filter | Verify completeness, then inspect a representative frame/stream for important groups |
+| Unknown capture | `wireshark_quick_analysis` | Already includes protocol hierarchy and `-z expert`; do not re-run those standalone tools afterward |
+| Uncovered payload protocol (e.g. from `open_file`) | `wireshark_get_packet_details(layers=...)` on 1 frame | Learn exact field names, then query with `wireshark_aggregate` or `wireshark_extract_fields` |
+| Count, distribution, top hosts, timeline | `wireshark_aggregate` with the relevant filter | Build `wireshark_index` first only for large captures (~20 MB+ / ~50k+ frames), multi-capture diffs/timelines, or 4+ capture-wide aggregations on the same file |
 | A specific host, frame, stream, or failure | Filtered extraction or packet/stream inspection | Broaden only if the local evidence cannot explain it |
 | Suspected compromise or root cause | A query distinguishing plausible explanations | Confirm with packet evidence and inspect the strongest counter-explanation |
 

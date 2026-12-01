@@ -97,11 +97,33 @@ class TestExfiltrationDetection:
         result = await mock_client.extract_fields(
             "test.pcap",
             ["ip.src", "ip.dst", "tcp.dstport", "tcp.len"],
-            display_filter="tcp && !ip.dst == 10.0.0.0/8 && !ip.dst == 172.16.0.0/12 && !ip.dst == 192.168.0.0/16",
+            display_filter="tcp.len > 0",
             limit=10000,
         )
         assert "tcp.len" in result
-        assert "10.0.0.0/8" in result
+        assert "tcp.len > 0" in result
+
+    @pytest.mark.asyncio
+    async def test_exfil_surfaces_internal_rfc1918_one_way_bulk_transfer_honestly(self) -> None:
+        from unittest.mock import AsyncMock
+
+        from wireshark_mcp.tools.anomaly import make_anomaly_tools
+        from wireshark_mcp.tools.envelope import parse_tool_result, success_response
+
+        rows = ["ip.src\tip.dst\ttcp.dstport\ttcp.len\tframe.number\tipv6.src\tipv6.dst"]
+        for i in range(10):
+            rows.append(f"172.16.0.10\t172.16.0.50\t8443\t530000\t{i + 1}\t\t")
+        mock_client = AsyncMock()
+        mock_client.extract_fields.side_effect = [success_response("\n".join(rows)), success_response("")]
+        tools = dict(make_anomaly_tools(mock_client))
+        parsed = parse_tool_result(await tools["wireshark_detect_exfiltration"]("internal.pcapng"))
+        assert parsed["success"] is True
+        assert parsed["coverage"]["scanned"] == 10
+        assert parsed["coverage"]["status"] == "complete"
+        [finding] = parsed["data"]["findings"]
+        assert finding["severity"] == "info"
+        assert finding["details"]["top_internal_transfers"][0]["bytes"] == 5_300_000
+        assert "internal/RFC1918" in parsed["data"]["summary"]
 
     @pytest.mark.asyncio
     async def test_exfil_checks_dns_length(self, mock_client: MockTSharkClient) -> None:
@@ -144,3 +166,21 @@ class TestProtocolAnomaly:
         )
         assert "_ws.col.Protocol" in result
         assert "!tcp.dstport in {80 443 8080 8443}" in result
+
+    @pytest.mark.asyncio
+    async def test_detects_tls_version_labels_and_ipv6_filters(self) -> None:
+        from unittest.mock import AsyncMock
+
+        from wireshark_mcp.tools.anomaly import make_anomaly_tools
+        from wireshark_mcp.tools.envelope import parse_tool_result, success_response
+
+        mock_client = AsyncMock()
+        mock_client.extract_fields.return_value = success_response(
+            "ip.src\tip.dst\ttcp.dstport\t_ws.col.Protocol\tframe.number\tipv6.src\tipv6.dst\n"
+            "\t\t9443\tTLSv1.3\t7\t2001:db8::1\t2001:db8::2\n"
+        )
+        tools = dict(make_anomaly_tools(mock_client))
+        parsed = parse_tool_result(await tools["wireshark_detect_protocol_anomalies"]("test.pcap"))
+        assert parsed["success"] is True
+        [finding] = parsed["data"]["findings"]
+        assert finding["evidence"][0]["filter"] == "ipv6.dst == 2001:db8::2 && tcp.dstport == 9443 && tls"

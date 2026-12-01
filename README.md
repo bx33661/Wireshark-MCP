@@ -50,6 +50,12 @@ Claude: [calls wireshark_extract_dns_queries → wireshark_detect_dns_tunnel]
         "Found repeated high-entropy DNS queries consistent with tunneling: ..."
 ```
 
+### New in 4.1
+
+- **Hierarchy-aware triage & calibrated detectors.** `wireshark_open_file` preserves protocol hierarchy counts and dominant payload protocols (guiding direct inspection of uncovered dissectors like DoIP/UDS instead of running generic IP/TCP checklists), gates `geoip`/`yara` on runtime availability, separates internal RFC1918 bulk flows from zeroed exfiltration scans, avoids `confirmed` negative claims at zero denominator, and distinguishes dissected single-flow UDP traffic from UDP floods.
+- **Single-pass TCP health & cleaner tool envelopes.** `wireshark_analyze_tcp_health` runs in 1 pass instead of 9 (adding no-SYN, unidirectional, and oversized-MSS segment checks), `wireshark_quick_analysis` includes exact `-z expert` counts, and `TSharkClient` strips host-global baseline startup `stderr` noise.
+- **Index schema v2, extcap backend & hardening.** RFC-4180 quoted TSV index exports (`SCHEMA_VERSION = 2`), `WIRESHARK_MCP_CAPTURE_BACKEND=tshark` for extcap interfaces, contiguous prefix result capping, strict path/pref sandboxing, and cross-platform installer/plugin isolation. Full notes: [4.1.0 changelog](changelog/4.1.0.md).
+
 ### New in 4.0
 
 - **Capture index.** With the optional `[index]` extra, `wireshark_index` dissects a capture once into a local DuckDB file. Later `wireshark_aggregate` and `wireshark_extract_fields` calls read it with answers identical to tshark: 408× faster at 1 GB, and at 10 GB it answers questions the tshark path stops on. It also adds read-only SQL, capture sets, first-seen timelines, capture or window diffs and Parquet export. See [Capture index](docs/capture-index.md).
@@ -84,7 +90,7 @@ See [plugin distribution](docs/plugin-installation.md) for local installation, o
 
 **Prerequisites:** Python 3.10+ and [Wireshark](https://www.wireshark.org/) with `tshark` on PATH.
 
-Wireshark MCP runs on the stable MCP Python SDK 2.x line (`mcp>=2.1.1,<3`).
+Wireshark MCP runs on the stable MCP Python SDK 2.x line (`mcp>=2.2.0,<3`).
 
 ```sh
 pip install wireshark-mcp
@@ -106,7 +112,7 @@ Optional extras add features on top of the base install: `index` (DuckDB capture
 pip install 'wireshark-mcp[index]'
 ```
 
-The container image and the plugin route ship without extras. Every setting, extra and limit is listed in the [configuration reference](docs/configuration.md).
+The container image and the plugin route include `[index]` (while `geoip` and `yara` remain optional). Every setting, extra and limit is listed in the [configuration reference](docs/configuration.md).
 
 The project also ships MCP and full TShark CLI analysis skills; see [skill discovery and usage](docs/skills.md).
 
@@ -125,7 +131,7 @@ Use wireshark_aggregate for any capture-wide count or distribution.
 Write findings to report.md.
 ```
 
-For a large capture, or several related ones, build the index first and keep the investigation in a case file:
+For a large capture (~20 MB+ / ~50k+ frames), 4+ repeated capture-wide aggregations on the same file, or multi-capture sets, build the index first and keep the investigation in a case file (for 1–3 queries on small captures, call `wireshark_aggregate` directly):
 
 ```
 Index big.pcapng with wireshark_index, then use wireshark_aggregate and
@@ -175,7 +181,7 @@ wireshark-mcp serve --profile core
 
 Runtime prompts and protocol recommendations respect the selected profile. Static guides may describe `full`-only workflows, but the server never recommends an excluded tool during capture discovery.
 
-Tool results are bounded too, since a result stays in the conversation for the rest of the session. Output over 8000 characters is truncated head-and-tail with a marker, and the tool's `offset` / `limit` / `display_filter` parameters are the way to page through the rest. Raise or lower the ceiling with:
+Tool results are bounded too, since a result stays in the conversation for the rest of the session. Output over 8000 characters is bounded: structured lists/dicts are trimmed by item count, multi-line text keeps a contiguous leading prefix so `offset` / `limit` / `display_filter` paging has no gap, and single-line prose is trimmed head-and-tail. Raise or lower the ceiling with:
 
 ```bash
 export WIRESHARK_MCP_MAX_RESULT_CHARS=16000

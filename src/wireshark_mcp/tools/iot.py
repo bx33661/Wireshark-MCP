@@ -3,8 +3,8 @@
 import logging
 
 from ..tshark.client import TSharkClient
-from .envelope import ProtocolHandler, normalize_tool_result, parse_tool_result, success_response
-from .formatting import INFO
+from .envelope import ProtocolHandler, envelope_response, normalize_tool_result, parse_tool_result, success_response
+from .formatting import INFO, has_tsv_data_rows, tsv_body_and_rows
 
 logger = logging.getLogger("wireshark_mcp")
 
@@ -34,22 +34,21 @@ def make_iot_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
             return normalize_tool_result(wrapped)
 
         data = wrapped.get("data", "")
-        if not isinstance(data, str) or len(data.strip()) < 20:
+        if not isinstance(data, str) or not has_tsv_data_rows(data):
             return success_response("No CoAP traffic found in this capture.")
 
         output_parts = ["CoAP Traffic Summary"]
 
-        lines = data.strip().splitlines()
+        _, rows = tsv_body_and_rows(data, header_hints=("coap.code", "ip.src"))
         methods: dict[str, int] = {}
         uri_paths: set[str] = set()
         tokens: set[str] = set()
 
-        for line in lines[1:]:
-            parts = line.split("\t")
+        for parts in rows:
             if len(parts) >= 8:
-                code = parts[5].strip().strip('"')
-                uri_path = parts[6].strip().strip('"')
-                token = parts[7].strip().strip('"')
+                code = parts[5]
+                uri_path = parts[6]
+                token = parts[7]
 
                 if code:
                     methods[code] = methods.get(code, 0) + 1
@@ -58,7 +57,7 @@ def make_iot_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
                 if token:
                     tokens.add(token)
 
-        output_parts.append(f"Total CoAP packets: {len(lines) - 1}")
+        output_parts.append(f"Total CoAP packets: {len(rows)}")
         output_parts.append(f"Unique tokens: {len(tokens)}")
 
         if methods:
@@ -71,6 +70,8 @@ def make_iot_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
 
         output_parts.append("\n" + data)
 
+        if wrapped.get("truncated") is True:
+            return envelope_response("\n".join(output_parts), coverage={"status": "partial"}, truncated=True)
         return success_response("\n".join(output_parts))
 
     async def _zigbee(pcap_file: str, limit: int) -> str:
@@ -93,22 +94,21 @@ def make_iot_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
             return normalize_tool_result(wrapped)
 
         data = wrapped.get("data", "")
-        if not isinstance(data, str) or len(data.strip()) < 20:
+        if not isinstance(data, str) or not has_tsv_data_rows(data):
             return success_response("No Zigbee traffic found in this capture.")
 
         output_parts = ["Zigbee Traffic Summary"]
 
-        lines = data.strip().splitlines()
+        _, rows = tsv_body_and_rows(data, header_hints=("zbee_nwk.src",))
         frame_types: dict[str, int] = {}
         profiles: set[str] = set()
         clusters: set[str] = set()
 
-        for line in lines[1:]:
-            parts = line.split("\t")
+        for parts in rows:
             if len(parts) >= 6:
-                frame_type = parts[2].strip().strip('"')
-                profile = parts[3].strip().strip('"')
-                cluster = parts[4].strip().strip('"')
+                frame_type = parts[2]
+                profile = parts[3]
+                cluster = parts[4]
 
                 if frame_type:
                     frame_types[frame_type] = frame_types.get(frame_type, 0) + 1
@@ -117,7 +117,7 @@ def make_iot_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
                 if cluster:
                     clusters.add(cluster)
 
-        output_parts.append(f"Total Zigbee packets: {len(lines) - 1}")
+        output_parts.append(f"Total Zigbee packets: {len(rows)}")
 
         if frame_types:
             output_parts.append("\nFrame type distribution:")
@@ -132,6 +132,8 @@ def make_iot_handlers(client: TSharkClient) -> dict[str, ProtocolHandler]:
 
         output_parts.append("\n" + data)
 
+        if wrapped.get("truncated") is True:
+            return envelope_response("\n".join(output_parts), coverage={"status": "partial"}, truncated=True)
         return success_response("\n".join(output_parts))
 
     return {

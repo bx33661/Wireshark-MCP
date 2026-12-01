@@ -2,10 +2,14 @@
 
 import asyncio
 import json
+import re
 import shutil
+import time
+from pathlib import Path
 
 import pytest
 
+from wireshark_mcp.tshark._capability import parse_suite_version
 from wireshark_mcp.tshark.client import TSharkClient
 
 
@@ -204,6 +208,23 @@ class TestCapabilities:
 
         assert result["success"]
         assert result["data"]["tshark"]["available"] is True
+        # Git builds used to report the commit token (`eac916f07299).`) as the version.
+        assert re.fullmatch(r"\d+\.\d+\.\d+", result["data"]["tshark"]["version"])
+
+    @pytest.mark.parametrize(
+        ("banner", "expected"),
+        [
+            ("TShark (Wireshark) 4.6.10 (Git commit eac916f07299).\n", "4.6.10"),
+            ("Capinfos (Wireshark) 4.6.10 (Git commit eac916f07299).\n", "4.6.10"),
+            ("Dumpcap (Wireshark) 4.4.0.\n", "4.4.0"),
+            ("TShark 4.6.0\n", "4.6.0"),
+            ("Mergecap (Wireshark) 3.6.2.\nCopyright 1998-2026\nGLib: 2.90.1\n", "3.6.2"),
+            ("tshark: Error processing rsa_privkeys:\n", "unknown"),
+            ("", "unknown"),
+        ],
+    )
+    def test_parse_suite_version_ignores_git_commit_token(self, banner: str, expected: str) -> None:
+        assert parse_suite_version(banner) == expected
 
     @pytest.mark.asyncio
     async def test_windows_capability_probes_do_not_open_console_windows(self, monkeypatch) -> None:
@@ -229,6 +250,35 @@ class TestCapabilities:
         assert result["success"] is True
         assert captured_kwargs
         assert all(kwargs["creationflags"] == 0x08000000 for kwargs in captured_kwargs)
+
+    def test_non_executable_tool_path_is_unavailable_on_posix(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.setattr("wireshark_mcp.toolchain.sys.platform", "linux")
+        non_exec = tmp_path / "dumpcap"
+        non_exec.write_text("#!/bin/sh\n", encoding="utf-8")
+        non_exec.chmod(0)
+
+        assert TSharkClient._tool_is_available(str(non_exec)) is False
+
+        monkeypatch.setenv("WIRESHARK_MCP_DUMPCAP_PATH", str(non_exec))
+        monkeypatch.setenv("WIRESHARK_MCP_TSHARK_PATH", str(non_exec))
+        client = TSharkClient()
+        assert client._tool_is_available(client.dumpcap_path) is False
+        assert client._select_capture_backend() == "tshark"
+
+    @pytest.mark.asyncio
+    async def test_check_capabilities_marks_permission_error_unavailable(self, monkeypatch) -> None:
+        client = TSharkClient()
+        client._tool_paths = {name: (f"/usr/bin/{name}" if name == "tshark" else None) for name in client._tool_paths}
+        monkeypatch.setattr(client, "_tool_is_available", lambda path: bool(path))
+
+        async def deny_exec(*_args, **_kwargs):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr("asyncio.create_subprocess_exec", deny_exec)
+        result = await client.check_capabilities()
+
+        assert result["success"] is True
+        assert result["data"]["tshark"]["available"] is False
 
 
 class TestRunCommand:
@@ -836,3 +886,286 @@ class TestSuiteBehavior:
         result = await mock_client.capture_packets("en0", "/tmp/out.pcapng", duration=10)
         assert "tshark" in result
         assert mock_client._last_cmd[0] == "tshark"
+
+
+class TestWave1SandboxCacheStreamingAndNative:
+    """Regression & integration tests for Wave 1 sandbox, cache, streaming, and tshark fixes."""
+
+    def test_output_path_rejects_allowed_root_and_existing_dir_while_output_dir_allows_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sandbox = tmp_path / "sandbox"
+        sandbox.mkdir()
+        sub = sandbox / "sub"
+        sub.mkdir()
+        client = TSharkClient(allowed_dirs=[str(sandbox)])
+
+        assert not client._validate_output_path(str(sandbox))["success"]
+        assert not client._validate_output_path(str(sub))["success"]
+        assert not client._validate_output_path(f"{sub}/")["success"]
+        assert client._validate_output_path(str(sandbox / "split_prefix"))["success"]
+        assert client._validate_output_dir(str(sandbox))["success"]
+
+        monkeypatch.setattr("wireshark_mcp.tshark._validation.sys.platform", "win32")
+        assert client._is_unsafe_windows_path(r"C:\safe\CONIN$")
+        assert client._is_unsafe_windows_path(r"C:\safe\CONOUT$.txt")
+        assert client._is_unsafe_windows_path(r"\??\C:\Windows\System32")
+
+        assert client._safe_cli_path("-evil.pcap") == "./-evil.pcap"
+        assert not client._validate_file("-")["success"]
+
+    def test_redact_command_and_diagnostics_cover_all_keylogs_and_uats(self) -> None:
+        cmd = [
+            "tshark",
+            "-o",
+            "ssh.keylog_file:/secret/ssh.keys",
+            "-o",
+            'uat:rsa_keys:"127.0.0.1","443","http","","/secret/rsa.pem"',
+        ]
+        rendered = TSharkClient._redact_command(cmd)
+        assert "/secret/ssh.keys" not in rendered
+        assert "/secret/rsa.pem" not in rendered
+        assert "ssh.keylog_file:<redacted>" in rendered
+        assert "uat:rsa_keys:<redacted>" in rendered
+
+        diag = TSharkClient._redact_diagnostics("err ssh.keylog_file:/secret/ssh.keys failed", cmd)
+        assert "/secret/ssh.keys" not in diag
+
+    @pytest.mark.asyncio
+    async def test_side_effecting_commands_are_never_cached_and_editcap_invalidates_output(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cap = tmp_path / "in.pcap"
+        cap.write_bytes(b"\x00" * 64)
+        out_pcap = tmp_path / "out.pcap"
+        out_pcap.write_bytes(b"\x00" * 64)
+        calls = {"n": 0}
+
+        class OkProc:
+            returncode = 0
+            stdout = None
+            stderr = None
+
+            async def communicate(self) -> tuple[bytes, bytes]:
+                return b"ok", b""
+
+        async def fake_exec(*_args, **_kwargs):
+            calls["n"] += 1
+            return OkProc()
+
+        monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
+        client = TSharkClient(allowed_dirs=[str(tmp_path)])
+
+        for _ in range(2):
+            await client.filter_and_save(str(cap), str(out_pcap), "tcp")
+        assert calls["n"] == 2
+
+        read_cmd = [client.tshark_path, "-r", str(out_pcap), "-T", "fields"]
+        await client._run_command(read_cmd)
+        assert client._cache.get(str(out_pcap), read_cmd) == "ok"
+        await client.editcap_trim(str(cap), str(out_pcap))
+        assert client._cache.get(str(out_pcap), read_cmd) is None
+
+    def test_result_cache_keylog_invalidation_and_utf8_ttl_eviction(self, tmp_path: Path) -> None:
+        cap = tmp_path / "tls.pcap"
+        keylog = tmp_path / "keys.log"
+        cap.write_bytes(b"cap")
+        keylog.write_text("CLIENT_RANDOM a b\n", encoding="utf-8")
+
+        cache = TSharkClient()._cache
+        cache._ttl = 0
+        utf8_val = "你好" * 5
+        cmd = ["tshark", "-r", str(cap), "-o", f"tls.keylog_file:{keylog}"]
+        cache.put(str(cap), cmd, utf8_val)
+        assert cache.stats["bytes"] == len(utf8_val.encode("utf-8"))
+
+        time.sleep(0.01)
+        assert cache.get(str(cap), cmd) is None
+        assert cache.stats["bytes"] == 0
+
+        cache._ttl = 300
+        cache.put(str(cap), cmd, "v1")
+        assert cache.get(str(cap), cmd) == "v1"
+        keylog.write_text("CLIENT_RANDOM a b\nCLIENT_RANDOM c d\n", encoding="utf-8")
+        assert cache.get(str(cap), cmd) is None
+
+    @pytest.mark.asyncio
+    async def test_streaming_handles_over_64kib_lines_without_limit_overrun(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cap = tmp_path / "bigline.pcap"
+        cap.write_bytes(b"\x00" * 32)
+        long_cell = "A" * 80_000
+
+        class ChunkedReader:
+            def __init__(self, payload: bytes) -> None:
+                self._buf = payload
+                self._pos = 0
+
+            async def read(self, n: int) -> bytes:
+                if self._pos >= len(self._buf):
+                    return b""
+                chunk = self._buf[self._pos : self._pos + min(n, 16_384)]
+                self._pos += len(chunk)
+                return chunk
+
+        class BigProc:
+            returncode = 0
+
+            def __init__(self, payload: bytes) -> None:
+                self.stdout = ChunkedReader(payload)
+                self.stderr = ChunkedReader(b"")
+
+            def kill(self) -> None:
+                pass
+
+            async def wait(self) -> int:
+                return 0
+
+        async def fake_exec(*_args, **_kwargs):
+            return BigProc(f"col\n{long_cell}\n".encode("ascii"))
+
+        monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
+        client = TSharkClient()
+
+        rows: list[list[str]] = []
+        res = await client._stream_field_rows([client.tshark_path, "-r", str(cap)], rows.append, max_rows=10)
+        assert res["success"] is True
+        assert rows == [[long_cell]]
+
+        raw = await client._run_command([client.tshark_path, "-r", str(cap)], limit_lines=5, stream_limit=True)
+        parsed = json.loads(raw)
+        assert parsed["success"] is True
+        assert long_cell in parsed["data"]
+
+    @pytest.mark.asyncio
+    async def test_nonzero_exit_not_swallowed_when_output_exceeds_limit_lines(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cap = tmp_path / "fail.pcap"
+        cap.write_bytes(b"\x00" * 32)
+
+        class FailProc:
+            returncode = 2
+            stdout = None
+            stderr = None
+
+            async def communicate(self) -> tuple[bytes, bytes]:
+                return b"line1\nline2\nline3\nline4\n", b"tshark: fatal syntax error"
+
+        async def fake_exec(*_args, **_kwargs):
+            return FailProc()
+
+        monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
+        client = TSharkClient()
+        res = json.loads(await client._run_command([client.tshark_path, "-r", str(cap)], limit_lines=2))
+        assert res["success"] is False
+        assert res["error"]["type"] == "ExecutionError"
+        assert "fatal syntax error" in res["error"]["details"]
+
+    @pytest.mark.asyncio
+    async def test_follow_stream_http2_mode_validation_and_truncated_flag(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = TSharkClient()
+        monkeypatch.setattr(client, "_validate_file", lambda _p: {"success": True})
+
+        bad_mode = json.loads(await client.follow_stream("x.pcap", 1, protocol="tcp", mode="bogus"))
+        assert not bad_mode["success"]
+        assert bad_mode["error"]["type"] == "InvalidParameter"
+
+        async def fake_run(cmd: list[str], **_kw) -> str:
+            assert "follow,http2,ascii,2,0" in cmd
+            return client._ok("line1\nline2\nline3\nline4")
+
+        monkeypatch.setattr(client, "_run_command", fake_run)
+        ok_res = json.loads(await client.follow_stream("x.pcap", 2, protocol="http2", mode="ascii", limit_lines=2))
+        assert ok_res["success"] is True
+        assert ok_res["truncated"] is True
+        assert "offset_lines=2" in ok_res["data"]
+
+    @pytest.mark.skipif(shutil.which("tshark") is None, reason="requires installed tshark")
+    @pytest.mark.asyncio
+    async def test_real_tshark_display_filter_beyond_limit_and_details_search(self, tmp_path: Path) -> None:
+        import importlib.util
+
+        spec_path = Path(__file__).parent / "fixtures" / "generate_pcaps.py"
+        spec = importlib.util.spec_from_file_location("fixtures_gen", spec_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        capture = str(mod.build_all_fixtures(tmp_path)["dns_tunnel"])
+
+        client = TSharkClient()
+        # Frame 3 is past limit=1 raw frame; -Y without -c must find frame 3.
+        packets_res = json.loads(await client.read_packets_json(capture, limit=1, display_filter="frame.number == 3"))
+        assert packets_res["success"] is True
+        parsed_packets = json.loads(packets_res["data"])
+        assert len(parsed_packets) == 1
+        assert parsed_packets[0]["_source"]["layers"]["frame"]["frame.number"] == "3"
+
+        prefs_res = json.loads(
+            await client.extract_with_prefs(
+                capture,
+                prefs=["tcp.desegment_tcp_streams:TRUE"],
+                fields=["frame.number"],
+                display_filter="frame.number == 3",
+                limit=1,
+            )
+        )
+        assert prefs_res["success"] is True
+        assert "\n3" in prefs_res["data"]
+
+        # Dot-containing string in scope='details' must not fail with PCRE2 exit 4.
+        search_res = json.loads(
+            await client.search_packet_contents(capture, "10.", search_type="string", scope="details")
+        )
+        assert search_res["success"] is True
+        assert "frame.number" in search_res["data"]
+
+    def test_baseline_startup_stderr_filter_preserves_capture_warnings(self, tmp_path: Path, monkeypatch) -> None:
+        from wireshark_mcp.tshark import client as client_mod
+
+        fake_tshark = tmp_path / "tshark"
+        fake_tshark.write_text("", encoding="utf-8")
+        cache_key = str(fake_tshark.resolve())
+        monkeypatch.setitem(
+            client_mod._BASELINE_STDERR_CACHE,
+            cache_key,
+            frozenset(
+                {
+                    "tshark: Error processing rsa_privkeys:",
+                    "Error loading RSA key file /tmp/rdp_rsa.pem: No such file or directory",
+                }
+            ),
+        )
+        raw = (
+            "tshark: Error processing rsa_privkeys:\n"
+            "Error loading RSA key file /tmp/rdp_rsa.pem: No such file or directory\n"
+            "capture-specific warning\n"
+        )
+        assert TSharkClient._filter_benign_stderr(str(fake_tshark), raw) == "capture-specific warning\n"
+        assert (
+            TSharkClient._filter_benign_stderr(
+                str(fake_tshark),
+                "tshark: Error processing rsa_privkeys:\nError loading RSA key file /tmp/rdp_rsa.pem: No such file or directory\n",
+            )
+            == ""
+        )
+
+    @pytest.mark.skipif(shutil.which("tshark") is None, reason="requires installed tshark")
+    @pytest.mark.asyncio
+    async def test_real_tshark_packet_list_has_no_host_baseline_stderr(self, tmp_path: Path) -> None:
+        import importlib.util
+
+        spec_path = Path(__file__).parent / "fixtures" / "generate_pcaps.py"
+        spec = importlib.util.spec_from_file_location("fixtures_gen", spec_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        capture = str(mod.build_all_fixtures(tmp_path)["dns_tunnel"])
+
+        client = TSharkClient()
+        res = json.loads(await client.get_packet_list(capture, limit=5))
+        assert res["success"] is True
+        assert "stderr" not in res or "Error processing rsa_privkeys" not in res["stderr"]

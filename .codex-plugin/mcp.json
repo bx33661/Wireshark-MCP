@@ -2,11 +2,26 @@
   "mcpServers": {
     "wireshark-mcp": {
       "command": "uv",
-      "args": ["run", "--locked", "--no-dev", "--extra", "index", "wireshark-mcp", "serve", "--transport", "stdio"],
+      "args": [
+        "run",
+        "--locked",
+        "--no-dev",
+        "--no-env-file",
+        "--extra",
+        "index",
+        "wireshark-mcp",
+        "serve",
+        "--transport",
+        "stdio"
+      ],
       "cwd": ".",
       "env_vars": [
         "WIRESHARK_MCP_ALLOWED_DIRS",
         "WIRESHARK_MCP_CASE_DIR",
+        "WIRESHARK_MCP_INDEX_DIR",
+        "WIRESHARK_MCP_INDEX_TIMEOUT",
+        "WIRESHARK_MCP_AGGREGATE_SCAN_LIMIT",
+        "WIRESHARK_MCP_AGGREGATE_TIMEOUT",
         "WIRESHARK_MCP_TSHARK_PATH",
         "WIRESHARK_MCP_CAPINFOS_PATH",
         "WIRESHARK_MCP_MERGECAP_PATH",
@@ -14,7 +29,8 @@
         "WIRESHARK_MCP_DUMPCAP_PATH",
         "WIRESHARK_MCP_CAPTURE_BACKEND",
         "WIRESHARK_MCP_TEXT2PCAP_PATH",
-        "WIRESHARK_MCP_MAX_RESULT_CHARS"
+        "WIRESHARK_MCP_MAX_RESULT_CHARS",
+        "GEOIP_DB_PATH"
       ]
     }
   }

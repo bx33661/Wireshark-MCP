@@ -1,6 +1,7 @@
 """Anomaly detection tools for Wireshark MCP — statistical and heuristic analysis."""
 
 import asyncio
+import ipaddress
 import logging
 import statistics
 from typing import Any
@@ -8,7 +9,7 @@ from typing import Any
 from ..tshark.client import TSharkClient
 from .envelope import envelope_response, normalize_tool_result, parse_tool_result
 from .findings import Finding, FindingConstraints, FindingEvidence, finalize_findings
-from .formatting import CRIT, OK, WARN, parse_tsv_rows
+from .formatting import CRIT, OK, WARN, tsv_body_and_rows
 
 logger = logging.getLogger("wireshark_mcp")
 
@@ -23,23 +24,78 @@ def _compute_jitter(intervals: list[float]) -> float:
     return statistics.stdev(intervals) / mean
 
 
-def _rows_with_header(data: str) -> list[list[str]]:
-    """Rows including the header line (callers slice it off) with cells kept raw."""
-    return parse_tsv_rows(data, skip_header=False, strip_quotes=False)
+def _rows(data: str, *header_hints: str) -> list[list[str]]:
+    """Strip any pagination footer and return unquoted data rows."""
+    _, rows = tsv_body_and_rows(data, header_hints=header_hints)
+    return rows
 
 
 def _cell(row: list[str], index: int) -> str:
-    return row[index].strip().strip('"') if len(row) > index else ""
+    return row[index] if len(row) > index else ""
+
+
+def _ip_cell(row: list[str], primary_idx: int, v6_idx: int) -> str:
+    """Return innermost IPv4/IPv6 value, falling back to trailing ipv6 column."""
+    raw = _cell(row, primary_idx) or _cell(row, v6_idx)
+    if "," in raw:
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        return parts[-1] if parts else ""
+    return raw
+
+
+def _escape_dfilter_str(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _ip_expr(field_base: str, ip: str) -> str:
+    field = f"ipv6.{field_base}" if ":" in ip else f"ip.{field_base}"
+    return f"{field} == {ip}"
+
+
+def _anomaly_protocol_filter(protocol: str) -> tuple[str, str] | None:
+    upper = protocol.upper()
+    if upper == "HTTP":
+        return "HTTP", "http"
+    if upper in {"HTTP2", "HTTP/2"}:
+        return "HTTP/2", "http2"
+    if upper.startswith(("TLS", "SSL")):
+        return "TLS", "tls"
+    return None
 
 
 def _frame(value: str) -> int | None:
     return int(value) if value.isdigit() else None
 
 
+_PRIVATE_OR_LOCAL_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("::1/128"),
+)
+
+
+def _is_private_or_local(ip_str: str) -> bool:
+    """Return True when ip_str falls inside RFC1918, loopback, link-local, or ULA ranges."""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return any(addr in net for net in _PRIVATE_OR_LOCAL_NETS)
+
+
 BEACON_FILTER = "tcp.flags.syn == 1 && tcp.flags.ack == 0"
 BEACON_LIMIT = 10000
-EXTERNAL_TCP_FILTER = "tcp && !ip.dst == 10.0.0.0/8 && !ip.dst == 172.16.0.0/12 && !ip.dst == 192.168.0.0/16"
-LONG_DNS_FILTER = "dns.qry.name.len > 50"
+TCP_PAYLOAD_FILTER = "tcp.len > 0"
+EXTERNAL_TCP_FILTER = (
+    "tcp && !ip.dst == 10.0.0.0/8 && !ip.dst == 172.16.0.0/12 && !ip.dst == 192.168.0.0/16 "
+    "&& !ip.dst == 127.0.0.0/8 && !ipv6.dst == fc00::/7 && !ipv6.dst == fe80::/10 && !ipv6.dst == ::1/128"
+)
+LONG_DNS_FILTER = "dns.flags.response == 0 && dns.qry.name.len > 50"
 LONG_DNS_LIMIT = 1000
 NONSTANDARD_PORT_FILTER = (
     "tcp && !(tcp.dstport == 80 || tcp.dstport == 443 || tcp.dstport == 8080 || tcp.dstport == 8443)"
@@ -51,7 +107,7 @@ def make_anomaly_tools(client: TSharkClient) -> list[tuple[str, Any]]:
 
     async def wireshark_detect_beaconing(pcap_file: str, min_connections: int = 10, max_jitter: float = 0.2) -> str:
         """[Anomaly] Detect periodic communication patterns (C2 beacons) by analyzing connection timing intervals and jitter."""
-        fields = ["ip.src", "ip.dst", "tcp.dstport", "frame.time_epoch", "frame.number"]
+        fields = ["ip.src", "ip.dst", "tcp.dstport", "frame.time_epoch", "frame.number", "ipv6.src", "ipv6.dst"]
         result = await client.extract_fields(pcap_file, fields, display_filter=BEACON_FILTER, limit=BEACON_LIMIT)
         wrapped = parse_tool_result(result)
         if not wrapped["success"]:
@@ -60,8 +116,7 @@ def make_anomaly_tools(client: TSharkClient) -> list[tuple[str, Any]]:
         scope = {"pcap_file": pcap_file, "filter": BEACON_FILTER, "min_connections": min_connections}
 
         data = wrapped.get("data", "")
-        rows = _rows_with_header(data) if isinstance(data, str) else []
-        data_rows = rows[1:]
+        data_rows = _rows(data, "ip.src", "frame.time_epoch") if isinstance(data, str) else []
 
         # Group connection attempts by (src, dst, port), keeping the first frame as an anchor.
         groups: dict[tuple[str, str, str], list[float]] = {}
@@ -73,7 +128,12 @@ def make_anomaly_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                 epoch = float(_cell(row, 3))
             except ValueError:
                 continue
-            key = (_cell(row, 0), _cell(row, 1), _cell(row, 2))
+            src = _ip_cell(row, 0, 5)
+            dst = _ip_cell(row, 1, 6)
+            port = _cell(row, 2)
+            if not src or not dst or not port:
+                continue
+            key = (src, dst, port)
             groups.setdefault(key, []).append(epoch)
             first_frames.setdefault(key, _frame(_cell(row, 4)))
 
@@ -101,7 +161,10 @@ def make_anomaly_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                         FindingEvidence(
                             frame=first_frames.get((src, dst, port)),
                             protocol="TCP",
-                            filter=f"ip.src == {src} && ip.dst == {dst} && tcp.dstport == {port} && {BEACON_FILTER}",
+                            filter=(
+                                f"{_ip_expr('src', src)} && {_ip_expr('dst', dst)} && "
+                                f"tcp.dstport == {port} && {BEACON_FILTER}"
+                            ),
                             description=f"{len(timestamps)} connection attempts at ~{mean_interval:.3f}s intervals",
                         )
                     ],
@@ -152,13 +215,13 @@ def make_anomaly_tools(client: TSharkClient) -> list[tuple[str, Any]]:
         """[Anomaly] Detect data exfiltration (large outbound transfers, DNS length anomalies, non-standard ports)."""
         tcp_task = client.extract_fields(
             pcap_file,
-            ["ip.src", "ip.dst", "tcp.dstport", "tcp.len", "frame.number"],
-            display_filter=EXTERNAL_TCP_FILTER,
+            ["ip.src", "ip.dst", "tcp.dstport", "tcp.len", "frame.number", "ipv6.src", "ipv6.dst"],
+            display_filter=TCP_PAYLOAD_FILTER,
             limit=limit,
         )
         dns_task = client.extract_fields(
             pcap_file,
-            ["ip.src", "dns.qry.name", "dns.qry.name.len", "frame.number"],
+            ["ip.src", "dns.qry.name", "dns.qry.name.len", "frame.number", "ipv6.src"],
             display_filter=LONG_DNS_FILTER,
             limit=LONG_DNS_LIMIT,
         )
@@ -167,32 +230,46 @@ def make_anomaly_tools(client: TSharkClient) -> list[tuple[str, Any]]:
         warnings: list[str] = []
         failed_checks: list[str] = []
         tcp_volumes: dict[tuple[str, str, str], int] = {}
+        private_volumes: dict[tuple[str, str, str], int] = {}
         tcp_frames: dict[tuple[str, str, str], int | None] = {}
+        pair_bytes: dict[tuple[str, str], int] = {}
         tcp_rows = 0
         if tcp_wrapped["success"]:
-            for row in _rows_with_header(str(tcp_wrapped.get("data", "")))[1:]:
+            for row in _rows(str(tcp_wrapped.get("data", "")), "ip.src", "tcp.len"):
                 try:
                     length = int(_cell(row, 3))
                 except ValueError:
                     continue
+                src = _ip_cell(row, 0, 5)
+                dst = _ip_cell(row, 1, 6)
+                port = _cell(row, 2)
+                if not src or not dst or not port:
+                    continue
                 tcp_rows += 1
-                key = (_cell(row, 0), _cell(row, 1), _cell(row, 2))
-                tcp_volumes[key] = tcp_volumes.get(key, 0) + length
+                key = (src, dst, port)
+                pair_bytes[(src, dst)] = pair_bytes.get((src, dst), 0) + length
+                if _is_private_or_local(dst):
+                    private_volumes[key] = private_volumes.get(key, 0) + length
+                else:
+                    tcp_volumes[key] = tcp_volumes.get(key, 0) + length
                 tcp_frames.setdefault(key, _frame(_cell(row, 4)))
             if tcp_wrapped.get("truncated") is True:
-                warnings.append(f"Outbound TCP rows hit the limit of {limit}; volumes are lower bounds.")
+                warnings.append(f"TCP payload rows hit the limit of {limit}; volumes are lower bounds.")
         else:
-            failed_checks.append("outbound TCP volume")
+            failed_checks.append("TCP payload volume")
 
         long_dns: list[dict[str, Any]] = []
         if dns_wrapped["success"]:
-            for row in _rows_with_header(str(dns_wrapped.get("data", "")))[1:]:
+            for row in _rows(str(dns_wrapped.get("data", "")), "dns.qry.name", "ip.src"):
                 if len(row) < 3:
+                    continue
+                qname = _cell(row, 1)
+                if qname.rstrip(".").lower().endswith((".in-addr.arpa", ".ip6.arpa")):
                     continue
                 long_dns.append(
                     {
-                        "src": _cell(row, 0),
-                        "query": _cell(row, 1),
+                        "src": _ip_cell(row, 0, 4),
+                        "query": qname,
                         "length": _cell(row, 2),
                         "frame": _frame(_cell(row, 3)),
                     }
@@ -201,10 +278,20 @@ def make_anomaly_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                 warnings.append(f"Long DNS query rows hit the limit of {LONG_DNS_LIMIT}.")
         else:
             failed_checks.append("long DNS queries")
-        truncated = bool(warnings)
+        truncated = (
+            bool(warnings)
+            or (bool(tcp_wrapped["success"]) and tcp_wrapped.get("truncated") is True)
+            or (bool(dns_wrapped["success"]) and dns_wrapped.get("truncated") is True)
+        )
         constraints = FindingConstraints(scanned=tcp_rows + len(long_dns), limit=limit, truncated=truncated)
 
         top_transfers = sorted(tcp_volumes.items(), key=lambda item: item[1], reverse=True)[:10]
+        top_private = sorted(private_volumes.items(), key=lambda item: item[1], reverse=True)[:10]
+        asymmetric_private = [
+            (key, total)
+            for key, total in top_private
+            if total >= 100_000 and pair_bytes.get((key[1], key[0]), 0) <= total * 0.05
+        ]
         findings: list[Finding] = []
         if top_transfers:
             findings.append(
@@ -217,7 +304,7 @@ def make_anomaly_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                         FindingEvidence(
                             frame=tcp_frames.get(key),
                             protocol="TCP",
-                            filter=f"ip.src == {key[0]} && ip.dst == {key[1]} && tcp.dstport == {key[2]}",
+                            filter=f"{_ip_expr('src', key[0])} && {_ip_expr('dst', key[1])} && tcp.dstport == {key[2]}",
                             value=f"{total} bytes",
                             description=f"{key[0]} -> {key[1]}:{key[2]}",
                         )
@@ -233,6 +320,38 @@ def make_anomaly_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                     },
                 )
             )
+        if top_private and (top_private[0][1] >= 1_000_000 or (not top_transfers and asymmetric_private)):
+            selected_private = asymmetric_private or top_private[:5]
+            findings.append(
+                Finding(
+                    observation=(
+                        f"Large TCP payload volume to internal/RFC1918 destinations ({len(private_volumes)} flows, "
+                        f"top {selected_private[0][1]} bytes; excluded from public outbound ranking)."
+                    ),
+                    severity="info",
+                    confidence="confirmed",
+                    evidence=[
+                        FindingEvidence(
+                            frame=tcp_frames.get(key),
+                            protocol="TCP",
+                            filter=f"{_ip_expr('src', key[0])} && {_ip_expr('dst', key[1])} && tcp.dstport == {key[2]}",
+                            value=f"{total} bytes",
+                            description=f"{key[0]} -> {key[1]}:{key[2]} (internal/RFC1918)",
+                        )
+                        for key, total in selected_private[:5]
+                    ],
+                    constraints=constraints,
+                    next_steps=[
+                        "Verify whether this internal/unidirectional bulk transfer reflects staging, lateral exfiltration, or lab traffic."
+                    ],
+                    details={
+                        "top_internal_transfers": [
+                            {"src": src, "dst": dst, "port": port, "bytes": total}
+                            for (src, dst, port), total in selected_private[:5]
+                        ]
+                    },
+                )
+            )
         if long_dns:
             findings.append(
                 Finding(
@@ -244,7 +363,7 @@ def make_anomaly_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                         FindingEvidence(
                             frame=entry["frame"],
                             protocol="DNS",
-                            filter=f'dns.qry.name == "{entry["query"]}"',
+                            filter=f'dns.qry.name == "{_escape_dfilter_str(entry["query"])}"',
                             value=entry["query"],
                             description=f"{entry['src']} queried a {entry['length']}-character name",
                         )
@@ -257,10 +376,18 @@ def make_anomaly_tools(client: TSharkClient) -> list[tuple[str, Any]]:
             )
         finalize_findings("wireshark_detect_exfiltration", pcap_file, findings)
 
-        summary = ["Data Exfiltration Detection Analysis", f"Total external TCP flows: {len(tcp_volumes)}"]
+        summary = [
+            "Data Exfiltration Detection Analysis",
+            f"Total public/external TCP flows: {len(tcp_volumes)} (internal/RFC1918 flows scanned: {len(private_volumes)})",
+        ]
         if top_transfers:
             summary.append(
                 f"{WARN} Top outbound transfer: {top_transfers[0][0][0]} -> {top_transfers[0][0][1]}:{top_transfers[0][0][2]} ({top_transfers[0][1]} bytes)"
+            )
+        elif top_private:
+            summary.append(
+                f"{OK} No public external TCP transfers; top internal/RFC1918 transfer: "
+                f"{top_private[0][0][0]} -> {top_private[0][0][1]}:{top_private[0][0][2]} ({top_private[0][1]} bytes)"
             )
         else:
             summary.append(f"{OK} No significant outbound TCP transfers to external IPs.")
@@ -276,7 +403,7 @@ def make_anomaly_tools(client: TSharkClient) -> list[tuple[str, Any]]:
             coverage["failed_checks"] = failed_checks
         return envelope_response(
             data={"findings": findings, "summary": "\n".join(summary)},
-            scope={"pcap_file": pcap_file, "filters": [EXTERNAL_TCP_FILTER, LONG_DNS_FILTER]},
+            scope={"pcap_file": pcap_file, "filters": [TCP_PAYLOAD_FILTER, LONG_DNS_FILTER]},
             coverage=coverage,
             truncated=truncated or None,
             warnings=warnings or None,
@@ -284,32 +411,39 @@ def make_anomaly_tools(client: TSharkClient) -> list[tuple[str, Any]]:
 
     async def wireshark_detect_protocol_anomalies(pcap_file: str, limit: int = 5000) -> str:
         """[Anomaly] Detect protocol anomalies (known protocols on non-standard ports, unusual protocol distributions)."""
-        fields = ["ip.src", "ip.dst", "tcp.dstport", "_ws.col.Protocol", "frame.number"]
+        fields = ["ip.src", "ip.dst", "tcp.dstport", "_ws.col.Protocol", "frame.number", "ipv6.src", "ipv6.dst"]
         result = await client.extract_fields(pcap_file, fields, display_filter=NONSTANDARD_PORT_FILTER, limit=limit)
         wrapped = parse_tool_result(result)
         if not wrapped["success"]:
             return normalize_tool_result(wrapped)
         truncated = wrapped.get("truncated") is True
-        data_rows = _rows_with_header(str(wrapped.get("data", "")))[1:]
+        data_rows = _rows(str(wrapped.get("data", "")), "_ws.col.Protocol", "ip.src")
 
         # Known protocols that are suspicious on non-standard ports
-        known_protocols = {"HTTP", "TLS", "SSL"}
         seen: set[tuple[str, str, str]] = set()
         anomalies: list[dict[str, Any]] = []
         for row in data_rows:
             if len(row) < 4:
                 continue
             protocol = _cell(row, 3)
-            dedup_key = (_cell(row, 1), _cell(row, 2), protocol.upper())
-            if protocol.upper() not in known_protocols or dedup_key in seen:
+            matched = _anomaly_protocol_filter(protocol)
+            if matched is None:
+                continue
+            proto_label, dfilter_proto = matched
+            src = _ip_cell(row, 0, 5)
+            dst = _ip_cell(row, 1, 6)
+            port = _cell(row, 2)
+            dedup_key = (dst, port, proto_label)
+            if not dst or not port or dedup_key in seen:
                 continue
             seen.add(dedup_key)
             anomalies.append(
                 {
-                    "src": _cell(row, 0),
-                    "dst": _cell(row, 1),
-                    "port": _cell(row, 2),
+                    "src": src,
+                    "dst": dst,
+                    "port": port,
                     "protocol": protocol,
+                    "dfilter_proto": dfilter_proto,
                     "frame": _frame(_cell(row, 4)),
                 }
             )
@@ -325,7 +459,7 @@ def make_anomaly_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                         FindingEvidence(
                             frame=entry["frame"],
                             protocol=entry["protocol"],
-                            filter=f"ip.dst == {entry['dst']} && tcp.dstport == {entry['port']} && {entry['protocol'].lower()}",
+                            filter=f"{_ip_expr('dst', entry['dst'])} && tcp.dstport == {entry['port']} && {entry['dfilter_proto']}",
                             description=f"{entry['src']} -> {entry['dst']}:{entry['port']} speaks {entry['protocol']}",
                         )
                         for entry in anomalies[:20]

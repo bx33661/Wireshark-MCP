@@ -19,7 +19,7 @@ MCP client
 
 ## MCP SDK compatibility
 
-The server targets the stable Python SDK 2.x line (`mcp>=2.1.1,<3`) and subclasses `MCPServer`. HTTP bind settings are passed when the transport starts, as required by v2; the legacy `--mount-path` CLI option is translated into explicit SSE and message endpoint paths. Protocol models use snake_case Python attributes and camelCase aliases on the wire. An in-memory client test performs a complete v2 negotiation, checks the advertised server version, and lists the public tools through the protocol rather than through private managers.
+The server targets the stable Python SDK 2.x line (`mcp>=2.2.0,<3`) and subclasses `MCPServer`. HTTP bind settings are passed when the transport starts, as required by v2; the legacy `--mount-path` CLI option is translated into explicit SSE and message endpoint paths. Protocol models use snake_case Python attributes and camelCase aliases on the wire. An in-memory client test performs a complete v2 negotiation, checks the advertised server version, and lists the public tools through the protocol rather than through private managers.
 
 ## Main modules
 
@@ -43,7 +43,7 @@ The server targets the stable Python SDK 2.x line (`mcp>=2.1.1,<3`) and subclass
 Registration order is deterministic because tool-list bytes are part of the repeated MCP prompt prefix. `WiresharkMCP.add_tool` removes redundant schema titles, attaches annotations, and rejects tools excluded by the active profile before they enter the manager.
 
 - `full`: every tool
-- `analysis`: excludes live capture and file-writing operations
+- `analysis`: excludes live capture and caller-directed pcap/artifact writing operations (`wireshark_case` and `wireshark_index` remain available)
 - `core`: also excludes decryption, dissection overrides, and low-level views
 
 Runtime prompts and protocol recommendations are filtered against the selected profile. Documentation tests separately ensure that every named tool exists in the full catalog.

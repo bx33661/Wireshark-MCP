@@ -1,6 +1,6 @@
 # Compatibility Matrix
 
-This document outlines verified operating systems, MCP clients, Wireshark/TShark versions, and transport protocols supported by Wireshark MCP 4.0.
+This document outlines verified operating systems, MCP clients, Wireshark/TShark versions, and transport protocols supported by Wireshark MCP 4.x.
 
 ## Status Definitions
 
@@ -16,11 +16,11 @@ To maintain rigorous engineering honesty, compatibility is categorized into thre
 | Specification / Standard | Tier | Notes |
 | :--- | :--- | :--- |
 | **MCP Protocol `2026-07-28`** | **Locally Verified** | Uses the stateless per-request envelope, advertises exactly `2026-07-28` through `server/discover`, and verifies discovery, tool listing, successful calls, and protocol-level `isError` on failed calls without session IDs. |
-| **MCP Python SDK `2.x`** | **CI Verified** | Built on top of `mcp>=2.1.1,<3`. |
+| **MCP Python SDK `2.x`** | **CI Verified** | Built on top of `mcp>=2.2.0,<3`. |
 | **Transport: `stdio`** | **CI / Locally Verified** | Default transport. Verified via subprocess pipe handshake in `test_real_stdio_subprocess_handshake`. |
 | **Transport: `Streamable HTTP`** | **Locally Verified** | Bound to loopback (`127.0.0.1`) by default. Verified via real subprocess listener and Starlette TestClient in `test_server.py`. |
 | **Transport: `HTTP + SSE`** | **Expected Compatible** | Maintained for legacy compatibility with MCP 1.x endpoints. Bound to loopback by default. |
-| **DuckDB `>=1.3` (optional `[index]` extra)** | **CI Verified** | `tests/test_capture_index.py` runs in the Linux and Windows tshark integration jobs, comparing every indexed aggregate and `extract_fields` case against the tshark path. Index files use schema version 1; indexes built by the 3.2 preview stay valid. Verified with DuckDB 1.5 and 2.0. |
+| **DuckDB `>=1.3` (optional `[index]` extra)** | **CI Verified** | `tests/test_capture_index.py` runs in the Linux and Windows tshark integration jobs, comparing every indexed aggregate and `extract_fields` case against the tshark path. Index files use schema version 2; older index files are automatically rebuilt on first use. Verified with DuckDB 1.5 and 2.0. |
 
 ---
 
@@ -28,7 +28,7 @@ To maintain rigorous engineering honesty, compatibility is categorized into thre
 
 | Client Environment | Transport | Integration Method | Compatibility Tier |
 | :--- | :--- | :--- | :--- |
-| **Claude Desktop** | `stdio` | `claude_desktop_config.json` via `wireshark-mcp install --client claude-desktop` | Config Supported (Installer Tested) |
+| **Claude Desktop** | `stdio` | `claude_desktop_config.json` via `wireshark-mcp install --client claude-desktop` (macOS, Windows) | Config Supported (Installer Tested) |
 | **Claude Code** | `stdio` | Project / Global MCP registration (`claude mcp add`) | Config Supported (CLI Validated) |
 | **Cursor** | `stdio` | `.cursor/mcp.json` via `wireshark-mcp install --client cursor` | Config Supported (Installer Tested) |
 | **Windsurf / Cascade** | `stdio` | `mcp_config.json` via `wireshark-mcp install --client windsurf` | Config Supported (Installer Tested) |

@@ -304,3 +304,56 @@ def test_cap_result_text_preserves_global_total_and_updates_next_offset() -> Non
     # next_offset MUST be offset + k so continuation does not skip items k..49!
     assert pag["next_offset"] == k
     assert pag["has_more"] is True
+
+
+def test_cap_result_text_downgrades_complete_coverage_and_preserves_findings() -> None:
+    raw = envelope_response(
+        data={
+            "summary": "Port scan detected",
+            "events": [{"i": i, "msg": "event" * 20} for i in range(50)],
+            "findings": [
+                {
+                    "id": "wf-1234567890abcdef",
+                    "tool": "wireshark_detect_port_scan",
+                    "severity": "high",
+                    "confidence": "candidate",
+                    "observation": "Port scan detected",
+                    "evidence": [{"frame": i, "filter": f"tcp.dstport == {i}"} for i in range(5)],
+                }
+            ],
+        },
+        coverage={"status": "complete", "scanned": 100, "limit": 1000},
+    )
+    capped = cap_result_text(raw, max_chars=900)
+    assert len(capped) <= 900
+    parsed = json.loads(capped)
+    assert parsed["truncated"] is True
+    assert parsed["coverage"]["status"] == "partial"
+    # Secondary list (`events`) is trimmed before `findings`, preserving the finding!
+    assert len(parsed["data"]["findings"]) == 1
+    assert parsed["data"]["findings"][0]["id"] == "wf-1234567890abcdef"
+    assert "next_offset" not in parsed["pagination"]
+
+    # Even with a single giant finding + summary, shrink summary/evidence instead of emptying findings.
+    single_finding_raw = envelope_response(
+        data={
+            "findings": [
+                {
+                    "id": "wf-abcdef1234567890",
+                    "tool": "wireshark_detect_dns_tunnel",
+                    "severity": "high",
+                    "confidence": "candidate",
+                    "observation": "Tunnel signal",
+                    "evidence": [{"frame": i, "description": "d" * 80} for i in range(40)],
+                }
+            ],
+            "summary": "Z" * 1500,
+        },
+        coverage={"status": "complete"},
+    )
+    capped_f = cap_result_text(single_finding_raw, max_chars=700)
+    assert len(capped_f) <= 700
+    parsed_f = json.loads(capped_f)
+    assert parsed_f["coverage"]["status"] == "partial"
+    assert len(parsed_f["data"]["findings"]) == 1
+    assert parsed_f["data"]["findings"][0]["id"] == "wf-abcdef1234567890"

@@ -8,7 +8,7 @@ import stat
 import tempfile
 from typing import Any, cast
 
-from ._clients import get_client_configs
+from ._clients import get_client_configs, is_client_detected
 from ._config_edit import has_entry, render_update, server_map
 from ._config_gen import SERVER_NAME
 
@@ -141,7 +141,7 @@ def _collect_client_rows(selected_clients: list[str] | None = None) -> list[dict
         config_path = os.path.join(config_dir, config_file)
         if os.path.exists(config_path):
             status = "configured" if _has_server_entry(config_path, name) else "config file found"
-        elif os.path.exists(config_dir):
+        elif is_client_detected(name, config_dir, config_file):
             status = "client detected"
         else:
             status = "not detected"

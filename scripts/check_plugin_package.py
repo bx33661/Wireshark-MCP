@@ -26,6 +26,34 @@ FILES = (
 )
 
 
+EXPECTED_CODEX_ENV_VARS = frozenset(
+    {
+        "WIRESHARK_MCP_ALLOWED_DIRS",
+        "WIRESHARK_MCP_CASE_DIR",
+        "WIRESHARK_MCP_INDEX_DIR",
+        "WIRESHARK_MCP_INDEX_TIMEOUT",
+        "WIRESHARK_MCP_AGGREGATE_SCAN_LIMIT",
+        "WIRESHARK_MCP_AGGREGATE_TIMEOUT",
+        "WIRESHARK_MCP_TSHARK_PATH",
+        "WIRESHARK_MCP_CAPINFOS_PATH",
+        "WIRESHARK_MCP_MERGECAP_PATH",
+        "WIRESHARK_MCP_EDITCAP_PATH",
+        "WIRESHARK_MCP_DUMPCAP_PATH",
+        "WIRESHARK_MCP_CAPTURE_BACKEND",
+        "WIRESHARK_MCP_TEXT2PCAP_PATH",
+        "WIRESHARK_MCP_MAX_RESULT_CHARS",
+        "GEOIP_DB_PATH",
+    }
+)
+EXPECTED_CLAUDE_ENV = {
+    "UV_PROJECT_ENVIRONMENT": "${CLAUDE_PLUGIN_ROOT}/.venv",
+    "VIRTUAL_ENV": "",
+    "PYTHONPATH": "",
+    "PYTHONHOME": "",
+    "PYTHONNOUSERSITE": "1",
+}
+
+
 def load(root: Path, path: str) -> dict:
     return json.loads((root / path).read_text(encoding="utf-8"))
 
@@ -66,6 +94,7 @@ def check(root: Path) -> dict:
             "run",
             "--locked",
             "--no-dev",
+            "--no-env-file",
             "--extra",
             "index",
             "wireshark-mcp",
@@ -76,9 +105,15 @@ def check(root: Path) -> dict:
             )
     if codex_mcp.get("cwd") != ".":
         raise ValueError("Codex launcher must start at plugin root")
+    missing_env = EXPECTED_CODEX_ENV_VARS - set(codex_mcp.get("env_vars", ()))
+    if missing_env:
+        raise ValueError(f"Codex launcher missing documented env_vars: {sorted(missing_env)}")
     args = claude_mcp["args"]
     if "--project" not in args or args[args.index("--project") + 1] != "${CLAUDE_PLUGIN_ROOT}":
         raise ValueError("Claude launcher must select its own plugin project")
+    claude_env = claude_mcp.get("env")
+    if not isinstance(claude_env, dict) or any(claude_env.get(k) != v for k, v in EXPECTED_CLAUDE_ENV.items()):
+        raise ValueError("Claude launcher must isolate Python and uv environment variables")
     for file in (".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json"):
         marketplace = load(root, file)
         if marketplace["name"] != "wireshark-mcp" or len(marketplace["plugins"]) != 1:

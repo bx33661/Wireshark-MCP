@@ -1,6 +1,6 @@
 {
   "name": "wireshark-mcp",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "description": "Packet capture analysis through Wireshark MCP, with MCP and native TShark investigation skills.",
   "author": { "name": "bx33661" },
   "homepage": "https://github.com/bx33661/Wireshark-MCP",
@@ -10,7 +10,27 @@
   "mcpServers": {
     "wireshark-mcp": {
       "command": "uv",
-      "args": ["run", "--project", "${CLAUDE_PLUGIN_ROOT}", "--locked", "--no-dev", "--extra", "index", "wireshark-mcp", "serve", "--transport", "stdio"]
+      "args": [
+        "run",
+        "--project",
+        "${CLAUDE_PLUGIN_ROOT}",
+        "--locked",
+        "--no-dev",
+        "--no-env-file",
+        "--extra",
+        "index",
+        "wireshark-mcp",
+        "serve",
+        "--transport",
+        "stdio"
+      ],
+      "env": {
+        "UV_PROJECT_ENVIRONMENT": "${CLAUDE_PLUGIN_ROOT}/.venv",
+        "VIRTUAL_ENV": "",
+        "PYTHONPATH": "",
+        "PYTHONHOME": "",
+        "PYTHONNOUSERSITE": "1"
+      }
     }
   }
 }

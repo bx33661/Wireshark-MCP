@@ -128,6 +128,24 @@ class TestDetectDnsTunnel:
         assert finding["confidence"] == "confirmed"
         assert "No DNS tunneling candidate indicators" in finding["observation"]
 
+    @pytest.mark.asyncio
+    async def test_detect_dns_tunnel_ignores_ptr_and_respects_two_level_suffixes(self) -> None:
+        mock_client = AsyncMock()
+        dns_rows = ["frame.number\tip.src\tdns.qry.name\tdns.qry.type"]
+        # 25 reverse PTR queries >50 chars must NOT be flagged as DNS tunneling
+        for i in range(25):
+            dns_rows.append(f"{i + 1}\t192.168.1.50\t1.0.0.127.longreversednsbranch{i:03d}.in-addr.arpa.\t12")
+        # 22 benign distinct *.co.uk roots (only 1 label before co.uk) must NOT inflate co.uk subdomain fanout
+        for i in range(22):
+            dns_rows.append(f"{100 + i}\t192.168.1.50\tsite{i}.co.uk\tA")
+
+        mock_client.extract_fields.return_value = success_response("\n".join(dns_rows))
+        tools = dict(make_threat_tools(mock_client))
+        parsed = parse_tool_result(await tools["wireshark_detect_dns_tunnel"]("test.pcap"))
+        finding = parsed["data"]["findings"][0]
+        assert finding["severity"] == "info"
+        assert "No DNS tunneling candidate indicators" in finding["observation"]
+
 
 class TestDetectDosAttack:
     """Tests for DoS detection queries and rate windowing."""
@@ -294,6 +312,96 @@ class TestDetectDosAttack:
         finding = parsed["data"]["findings"][0]
         assert finding["confidence"] != "confirmed"
         assert "stealth scan checks failed to execute" in finding["observation"]
+
+    @pytest.mark.asyncio
+    async def test_port_scan_zero_scanned_does_not_claim_confirmed_negative(self) -> None:
+        mock_client = AsyncMock()
+        mock_client.extract_fields.side_effect = [
+            success_response("frame.number\tip.src\tip.dst\ttcp.dstport"),
+            success_response(""),
+            success_response(""),
+        ]
+        tools = dict(make_threat_tools(mock_client))
+        parsed = parse_tool_result(await tools["wireshark_detect_port_scan"]("udp-only.pcap"))
+        assert parsed["success"] is True
+        assert parsed["coverage"]["scanned"] == 0
+        assert parsed["data"]["findings"] == []
+        assert "not applicable" in parsed["data"]["summary"].lower()
+
+    @pytest.mark.asyncio
+    async def test_dos_zero_scanned_does_not_claim_confirmed_negative(self) -> None:
+        mock_client = AsyncMock()
+        mock_client.extract_fields.side_effect = [
+            success_response(""),
+            success_response(""),
+            success_response(""),
+            success_response(""),
+            success_response(""),
+        ]
+        tools = dict(make_threat_tools(mock_client))
+        parsed = parse_tool_result(await tools["wireshark_detect_dos_attack"]("other-proto.pcap"))
+        assert parsed["success"] is True
+        assert parsed["coverage"]["scanned"] == 0
+        assert parsed["data"]["findings"] == []
+        assert "not applicable" in parsed["data"]["summary"].lower()
+
+    @pytest.mark.asyncio
+    async def test_dos_single_dissected_udp_flow_is_not_flagged_as_flood(self) -> None:
+        mock_client = AsyncMock()
+        udp_rows = [
+            "frame.number\tframe.time_relative\tip.dst\tudp.dstport\tframe.len\tipv6.dst\tip.src\tudp.srcport\t_ws.col.Protocol\tipv6.src"
+        ]
+        for i in range(350):
+            udp_rows.append(f"{i + 1}\t{i * 0.01:.2f}\t172.16.0.50\t13400\t120\t\t172.16.0.10\t49152\tDoIP\t")
+        mock_client.extract_fields.side_effect = [
+            success_response(""),
+            success_response(""),
+            success_response(""),
+            success_response("\n".join(udp_rows)),
+            success_response(""),
+        ]
+        tools = dict(make_threat_tools(mock_client))
+        parsed = parse_tool_result(await tools["wireshark_detect_dos_attack"]("doip.pcap"))
+        assert parsed["success"] is True
+        [finding] = parsed["data"]["findings"]
+        assert finding["severity"] == "info"
+        assert finding["confidence"] == "confirmed"
+        assert "No anomalous DoS/DDoS flood" in finding["observation"]
+        assert "single dissected flow" in parsed["data"]["summary"]
+        assert "DoIP" in parsed["data"]["summary"]
+
+    @pytest.mark.asyncio
+    async def test_dos_per_signal_windows_and_honest_single_sided_flag(self) -> None:
+        mock_client = AsyncMock()
+        # 100 SYNs inside 1 second, while one benign ICMP packet arrives at t=600.0
+        syn_rows = ["frame.number\tframe.time_relative\tip.src\tip.dst"]
+        for i in range(100):
+            syn_rows.append(f"{i + 1}\t{i * 0.01:.2f}\t10.0.0.1\t10.0.0.2")
+
+        mock_client.extract_fields.side_effect = [
+            success_response("\n".join(syn_rows)),
+            success_response("frame.number\tframe.time_relative\n200\t0.10"),
+            success_response("frame.number\tframe.time_relative\tip.src\tip.dst\n300\t600.0\t10.0.0.9\t10.0.0.2"),
+            success_response(""),
+            success_response(""),
+        ]
+        tools = dict(make_threat_tools(mock_client))
+        parsed = parse_tool_result(await tools["wireshark_detect_dos_attack"]("test.pcap"))
+        finding = parsed["data"]["findings"][0]
+        assert finding["severity"] == "medium"
+        assert any("SYN flood" in ev["description"] for ev in finding["evidence"])
+        assert finding["constraints"]["single_sided"] is False
+
+        # Truncated empty/small scan must NOT set single_sided=True
+        mock_client.extract_fields.side_effect = [
+            envelope_response("1\t0.00\t10.0.0.1\t10.0.0.2", truncated=True),
+            success_response(""),
+            success_response(""),
+            success_response(""),
+            success_response(""),
+        ]
+        trunc_parsed = parse_tool_result(await tools["wireshark_detect_dos_attack"]("test.pcap"))
+        assert trunc_parsed["data"]["findings"][0]["constraints"]["single_sided"] is False
 
 
 class TestAnalyzeSuspiciousTraffic:

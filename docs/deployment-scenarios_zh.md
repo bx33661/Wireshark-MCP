@@ -42,7 +42,7 @@ ssh -L 8080:127.0.0.1:8080 user@analysis-host
 从 GitHub Container Registry 拉取官方多平台镜像：
 
 ```sh
-docker pull ghcr.io/bx33661/wireshark-mcp:4.0.0
+docker pull ghcr.io/bx33661/wireshark-mcp:4.1.0
 ```
 
 只读挂载抓包并限制允许访问的目录：
@@ -52,7 +52,7 @@ docker run --rm -p 127.0.0.1:8080:8080 \
   -v "$PWD/captures:/captures:ro" \
   -v "$PWD/results:/results" \
   -e WIRESHARK_MCP_ALLOWED_DIRS=/captures,/results \
-  ghcr.io/bx33661/wireshark-mcp:4.0.0
+  ghcr.io/bx33661/wireshark-mcp:4.1.0
 ```
 
 镜像默认以非 root 用户运行，通过 8080 端口提供 Streamable HTTP，并使用
@@ -74,7 +74,7 @@ docker run --rm -p 127.0.0.1:8080:8080 \
   -v "$PWD/results:/results" \
   -v wireshark-index:/index \
   -e WIRESHARK_MCP_ALLOWED_DIRS=/captures,/results \
-  ghcr.io/bx33661/wireshark-mcp:4.0.0
+  ghcr.io/bx33661/wireshark-mcp:4.1.0
 ```
 
 写文件工具只有在 `WIRESHARK_MCP_ALLOWED_DIRS` 指向现有目录后才可运行；一旦配置，
@@ -103,8 +103,10 @@ wireshark-mcp clients --format json
 
 ## 恢复
 
-安装器采用原子写入，但不会保存可回滚副本。受管客户端在安装前应自行备份配置。
-需要移除服务配置时运行：
+修改已有配置文件前，安装器会在同目录创建独占的 `*.wireshark-mcp-*.bak`
+文件保存修改前的完整字节（不会自动删除，且可能保留其他服务的凭据，详见
+[安装指南](installation_zh.md)）。恢复整份文件可将对应备份覆盖回 `path`；
+若仅移除本服务配置，请运行：
 
 ```sh
 wireshark-mcp uninstall --client cursor

@@ -24,6 +24,7 @@ the ``nosec B608`` markers assert.
 from __future__ import annotations
 
 import math
+import time
 from typing import TYPE_CHECKING, Any
 
 from ..tools.stats import (
@@ -193,13 +194,24 @@ def aggregate(
     timeout: float,
 ) -> tuple[list[dict[str, Any]], int, int, list[str]] | None:
     """Return (groups, matched packets, skipped invalid time, warnings), or None to stream instead."""
+    from .store import CaptureIndexError
+
     numeric_fields = list(numeric_operations)
     query = _Query(where_sql, group_fields, distinct_fields, numeric_fields, time_bucket_seconds)
+    deadline = time.monotonic() + timeout
 
-    (gate,) = store.fetch([handle], query.gates(), params, timeout=timeout)
+    def _remaining() -> float:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise CaptureIndexError("TimeoutError", f"Index query timed out after {timeout} seconds")
+        return rem
+
+    (gate,) = store.fetch([handle], query.gates(), params, timeout=_remaining())
     matched, skipped_time, bad_time, *rest = gate
     if matched > max_rows or bad_time:
         return None
+    if int(matched) - int(skipped_time) <= 0:
+        return [], int(matched), int(skipped_time), []
     invalid_numeric: set[str] = set()
     for position, field in enumerate(numeric_fields):
         bad, abs_sum, has_invalid = rest[3 * position : 3 * position + 3]
@@ -215,7 +227,7 @@ def aggregate(
             return None
         ambiguous = ambiguous or bool(multi)
 
-    rows = store.fetch([handle], query.groups(), params, timeout=timeout)
+    rows = store.fetch([handle], query.groups(), params, timeout=_remaining())
     if len(rows) >= MAX_AGGREGATE_GROUPS:
         return None
     width = len(query.keys)
@@ -226,7 +238,7 @@ def aggregate(
 
     total_distinct = 0
     for position, field in enumerate(distinct_fields):
-        for row in store.fetch([handle], query.distinct(position), params, timeout=timeout):
+        for row in store.fetch([handle], query.distinct(position), params, timeout=_remaining()):
             count = int(row[width])
             if count >= MAX_DISTINCT_PER_GROUP:
                 return None

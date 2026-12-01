@@ -21,8 +21,10 @@ level without parentheses is refused rather than guessing precedence.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 
 from ..tools.stats import LITERAL_STRING_FIELDS
@@ -106,12 +108,26 @@ def _tokenize(text: str) -> list[_Token]:
 
 def _decode_string(token: _Token) -> str:
     body = token.text[1:-1]
-    if "\\" in body:
-        # Only plain escapes are reproducible; byte escapes would need tshark's rules.
-        if re.search(r"\\[^\"\\]", body):
+    if "\\" not in body:
+        return body
+    out: list[str] = []
+    idx = 0
+    while idx < len(body):
+        ch = body[idx]
+        if ch != "\\":
+            out.append(ch)
+            idx += 1
+            continue
+        if idx + 1 >= len(body):
+            raise UnsupportedFilter("dangling escape in string literal")
+        nxt = body[idx + 1]
+        if nxt in {'"', "\\"}:
+            out.append(nxt)
+            idx += 2
+        else:
+            # Only plain escapes are reproducible; byte/octal escapes need tshark's rules.
             raise UnsupportedFilter('string escapes other than \\" and \\\\ are not supported')
-        body = body.replace('\\"', '"').replace("\\\\", "\\")
-    return body
+    return "".join(out)
 
 
 def _quote_ident(name: str) -> str:
@@ -119,11 +135,18 @@ def _quote_ident(name: str) -> str:
 
 
 class _Translator:
-    def __init__(self, tokens: list[_Token], columns: set[str], protocols: set[str]) -> None:
+    def __init__(
+        self,
+        tokens: list[_Token],
+        columns: set[str],
+        protocols: set[str],
+        ambiguous_fields: set[str] | None = None,
+    ) -> None:
         self.tokens = tokens
         self.position = 0
         self.columns = columns
         self.protocols = protocols
+        self.ambiguous_fields = ambiguous_fields or set()
         self.params: list[Any] = []
         self.fields: set[str] = set()
 
@@ -205,13 +228,19 @@ class _Translator:
     def translate_presence(self, name: str) -> str:
         if "." in name or name in self.columns or name in FIELD_ALIASES:
             columns = self.resolve_columns(name)
-            return "(" + " OR ".join(f"COALESCE({_quote_ident(c)}, '') <> ''" for c in columns) + ")"
-        lowered = name.lower()
-        if not _PROTOCOL_RE.match(lowered):
+            clauses = [
+                f"{_quote_ident(c)} IS NOT NULL"
+                if INDEX_FIELDS.get(c, "string") == "string"
+                else f"COALESCE({_quote_ident(c)}, '') <> ''"
+                for c in columns
+            ]
+            return "(" + " OR ".join(clauses) + ")"
+        # Wireshark display-filter protocol names are case-sensitive lowercase.
+        if name != name.lower() or not _PROTOCOL_RE.match(name):
             raise UnsupportedFilter(f"{name!r} is not a recognised protocol name")
         if "frame.protocols" not in self.columns:
             raise UnsupportedFilter("frame.protocols is not in the index")
-        protocol = PROTOCOL_ALIASES.get(lowered, lowered)
+        protocol = PROTOCOL_ALIASES.get(name, name)
         if protocol not in self.protocols:
             # Unseen names may be typos (tshark rejects them) or protocols that
             # never appear in frame.protocols; only tshark can tell which.
@@ -222,8 +251,11 @@ class _Translator:
 
     def elements(self, column: str) -> str:
         quoted = _quote_ident(column)
+        kind: FieldKind = INDEX_FIELDS.get(column, "string")
         if column in LITERAL_STRING_FIELDS:
-            return f"list_filter([COALESCE({quoted}, '')], lambda v: v <> '')"
+            return f"(CASE WHEN {quoted} IS NULL THEN [] ELSE [{quoted}] END)"
+        if kind == "string":
+            return f"(CASE WHEN {quoted} IS NULL THEN [] WHEN {quoted} = '' THEN [''] ELSE string_split({quoted}, ',') END)"
         return f"list_filter(string_split(COALESCE({quoted}, ''), ','), lambda v: v <> '')"
 
     def element_predicate(self, column: str, operator: str, literal: _Token) -> str:
@@ -231,11 +263,21 @@ class _Translator:
         kind: FieldKind = INDEX_FIELDS.get(column, "string")
         value = _decode_string(literal) if literal.kind == "string" else literal.text
 
+        if kind == "string" and literal.kind != "string":
+            raise UnsupportedFilter(f"string comparison on {column} requires a quoted string literal")
+        if kind in {"ipv4", "number", "bool", "mac"} and literal.kind != "word":
+            raise UnsupportedFilter(f"{kind} comparison on {column} does not accept quoted string literals")
+
         if operator == "contains":
             if kind != "string":
                 raise UnsupportedFilter(f"'contains' on {column} is not supported by the index")
+            if not value or "," in value or "\\" in value or column in self.ambiguous_fields:
+                raise UnsupportedFilter(f"'contains' value or ambiguous delimiters in {column} require tshark")
             self.params.append(value)
             return "contains(v, ?)"
+
+        if kind == "string" and (not value or "," in value or "\\" in value or column in self.ambiguous_fields):
+            raise UnsupportedFilter(f"empty, delimiter, or ambiguous values in {column} require tshark")
 
         if kind == "bool":
             if operator not in {"==", "!="}:
@@ -249,9 +291,20 @@ class _Translator:
         if kind == "number":
             if not _NUMBER_RE.match(value):
                 raise UnsupportedFilter(f"{value!r} is not a plain number for {column}")
-            number = int(value, 16) if value.lower().startswith("0x") else float(value)
-            self.params.append(number)
-            parsed = "(CASE WHEN v ILIKE '0x%' THEN TRY_CAST(v AS UBIGINT)::DOUBLE ELSE TRY_CAST(v AS DOUBLE) END)"
+            if "." in value:
+                whole, frac = value.split(".", 1)
+                if len(frac) > 9 or len(whole) + len(frac) > 38:
+                    raise UnsupportedFilter(f"high-precision numeric literal {value!r} requires tshark")
+                self.params.append(Decimal(value))
+                parsed = "TRY_CAST(v AS DECIMAL(38, 9))"
+            else:
+                ival = int(value, 16) if value.lower().startswith("0x") else int(value, 10)
+                if ival >= 2**64:
+                    raise UnsupportedFilter(f"integer literal {value!r} exceeds 64-bit unsigned range")
+                self.params.append(ival)
+                parsed = (
+                    "(CASE WHEN v ILIKE '0x%' THEN TRY_CAST(v AS UBIGINT)::HUGEINT ELSE TRY_CAST(v AS HUGEINT) END)"
+                )
             return f"{parsed} {operator} ?"
 
         if operator not in {"==", "!="}:
@@ -259,6 +312,12 @@ class _Translator:
         if kind == "ipv4":
             if not _IPV4_RE.match(value):
                 raise UnsupportedFilter(f"{value!r} is not a single IPv4 address")
+            try:
+                addr = ipaddress.IPv4Address(value)
+            except ValueError as exc:
+                raise UnsupportedFilter(f"{value!r} is not a valid IPv4 address") from exc
+            if str(addr) != value:
+                raise UnsupportedFilter(f"non-canonical IPv4 address {value!r} requires tshark")
         elif kind == "mac":
             value = value.lower()
             if not _MAC_RE.match(value):
@@ -301,13 +360,19 @@ class _Translator:
         return "(" + " OR ".join(self.any_match(columns, "==", literal) for literal in literals) + ")"
 
 
-def translate_filter(display_filter: str, columns: set[str], protocols: set[str]) -> TranslatedFilter:
+def translate_filter(
+    display_filter: str,
+    columns: set[str],
+    protocols: set[str],
+    *,
+    ambiguous_fields: set[str] | None = None,
+) -> TranslatedFilter:
     """Translate ``display_filter`` or raise :class:`UnsupportedFilter`.
 
     ``protocols`` is the set of frame.protocols tokens seen in the capture.
     """
     if not display_filter.strip():
         return TranslatedFilter("TRUE")
-    translator = _Translator(_tokenize(display_filter), columns, protocols)
+    translator = _Translator(_tokenize(display_filter), columns, protocols, ambiguous_fields=ambiguous_fields)
     sql = translator.parse()
     return TranslatedFilter(sql, translator.params, translator.fields)

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ..tshark.client import TSharkClient
-from .envelope import envelope_response, error_response, parse_tool_result, success_response
+from .envelope import envelope_response, error_response, parse_tool_result
 from .findings import Finding, FindingEvidence, Severity, finalize_findings
 from .formatting import CRIT, INFO, OK, WARN
 
@@ -28,44 +28,56 @@ except ImportError:
 _compiled_rules: Any = None
 
 
+def is_yara_available() -> bool:
+    """Return True when yara-python is installed."""
+    return bool(_YARA_AVAILABLE)
+
+
 def _load_yara_rules() -> Any:
     """Load and compile YARA rules from bundled + user directories."""
     global _compiled_rules
     if _compiled_rules is not None:
         return _compiled_rules
 
-    rule_sources: dict[str, str] = {}
+    candidates: dict[str, str] = {}
 
     try:
         data_ref = importlib_resources.files("wireshark_mcp") / "data" / "yara" / "basic_rules.yar"
         with importlib_resources.as_file(data_ref) as fp:
-            rule_sources["builtin_basic"] = fp.read_text(encoding="utf-8")
+            candidates["builtin_basic"] = fp.read_text(encoding="utf-8")
     except Exception:
         logger.warning("Could not load bundled YARA rules")
 
     user_dir = Path.home() / ".wireshark-mcp" / "yara"
     if user_dir.exists():
-        for f in sorted(user_dir.glob("*.yar")):
-            try:
-                rule_sources[f"user_{f.stem}"] = f.read_text(encoding="utf-8")
-            except Exception:
-                logger.warning("Could not load user YARA rule: %s", f)
-        for f in sorted(user_dir.glob("*.yara")):
-            try:
-                rule_sources[f"user_{f.stem}"] = f.read_text(encoding="utf-8")
-            except Exception:
-                logger.warning("Could not load user YARA rule: %s", f)
+        for ext in ("*.yar", "*.yara"):
+            for f in sorted(user_dir.glob(ext)):
+                namespace = f"user_{f.stem}"
+                if namespace in candidates:
+                    namespace = f"user_{f.name}"
+                try:
+                    candidates[namespace] = f.read_text(encoding="utf-8")
+                except Exception:
+                    logger.warning("Could not load user YARA rule: %s", f)
 
-    if not rule_sources:
+    valid_sources: dict[str, str] = {}
+    for namespace, source in candidates.items():
+        try:
+            _yara_module.compile(source=source)
+            valid_sources[namespace] = source
+        except Exception as exc:
+            logger.warning("Skipping invalid YARA rule source %s: %s", namespace, exc)
+
+    if not valid_sources:
         return None
 
     try:
-        _compiled_rules = _yara_module.compile(sources=rule_sources)
-    except Exception as e:
-        logger.error("Failed to compile YARA rules: %s", e)
+        _compiled_rules = _yara_module.compile(sources=valid_sources)
+    except Exception as exc:
+        logger.error("Failed to compile YARA rules: %s", exc)
         return None
 
-    logger.info("YARA rules compiled: %d source(s)", len(rule_sources))
+    logger.info("YARA rules compiled: %d source(s)", len(valid_sources))
     return _compiled_rules
 
 
@@ -105,31 +117,46 @@ def make_yara_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                 error_type="ConfigurationError",
             )
 
-        use_temp = not dest_dir
-        if use_temp:
-            temp_result = client._create_temporary_output_dir("wireshark_yara_")
-            if not temp_result["success"]:
+        if dest_dir:
+            dir_validation = client._validate_output_dir(dest_dir)
+            if not dir_validation["success"]:
                 return error_response(
-                    temp_result["error"]["message"],
-                    error_type=temp_result["error"]["type"],
+                    dir_validation["error"]["message"],
+                    error_type=dir_validation["error"]["type"],
                 )
-            export_dir = str(temp_result["path"])
-        else:
-            export_dir = dest_dir
+
+        # Always export into a fresh staging directory so pre-existing files in dest_dir
+        # are never mixed into the scan results or findings for this capture.
+        temp_result = client._create_temporary_output_dir("wireshark_yara_")
+        if not temp_result["success"]:
+            return error_response(
+                temp_result["error"]["message"],
+                error_type=temp_result["error"]["type"],
+            )
+        staging_dir = str(temp_result["path"])
 
         try:
-            export_result = await client.export_objects(pcap_file, protocol, export_dir)
+            export_result = await client.export_objects(pcap_file, protocol, staging_dir)
             wrapped = parse_tool_result(export_result)
             if not wrapped["success"]:
+                err = wrapped.get("error") or {}
                 return error_response(
-                    f"Failed to export {protocol} objects: {wrapped.get('error', {}).get('message', 'unknown')}",
+                    f"Failed to export {protocol} objects: {err.get('message', 'unknown')}",
+                    error_type=err.get("type", "ToolError"),
                 )
 
-            export_path = Path(export_dir)
-            files = [f for f in export_path.iterdir() if f.is_file()]
+            staging_path = Path(staging_dir)
+            files = sorted(f for f in staging_path.iterdir() if f.is_file())
 
             if not files:
-                return success_response(f"{OK} No files exported from {protocol} traffic — nothing to scan.")
+                return envelope_response(
+                    data={
+                        "findings": [],
+                        "summary": f"{OK} No files exported from {protocol} traffic — nothing to scan.",
+                    },
+                    scope={"pcap_file": pcap_file, "protocol": protocol},
+                    coverage={"status": "complete", "files": 0, "scan_errors": 0},
+                )
 
             results: list[str] = []
             findings: list[Finding] = []
@@ -137,7 +164,7 @@ def make_yara_tools(client: TSharkClient) -> list[tuple[str, Any]]:
             severity_counts: dict[str, int] = {}
             scan_errors = 0
 
-            for fpath in sorted(files):
+            for fpath in files:
                 try:
                     matches = rules.match(str(fpath))
                 except Exception as exc:
@@ -147,19 +174,20 @@ def make_yara_tools(client: TSharkClient) -> list[tuple[str, Any]]:
 
                 if matches:
                     for match in matches:
-                        severity = "medium"
+                        severity_raw = "medium"
                         category = "unknown"
                         description = match.rule
 
                         if hasattr(match, "meta"):
-                            severity = match.meta.get("severity", "medium")
-                            category = match.meta.get("category", "unknown")
-                            description = match.meta.get("description", match.rule)
+                            severity_raw = str(match.meta.get("severity", "medium"))
+                            category = str(match.meta.get("category", "unknown"))
+                            description = str(match.meta.get("description", match.rule))
 
+                        sev_norm = _finding_severity(severity_raw)
                         findings.append(
                             Finding(
                                 observation=f"YARA rule {match.rule} matched exported {protocol} object {fpath.name}.",
-                                severity=_finding_severity(severity),
+                                severity=sev_norm,
                                 # A signature hit is strong but rules can be broad; confirm by
                                 # reviewing the object and the stream that carried it.
                                 confidence="likely",
@@ -168,7 +196,7 @@ def make_yara_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                                         protocol=protocol.upper(),
                                         field="yara.rule",
                                         value=f"{fpath.name}: {match.rule}",
-                                        description=str(description),
+                                        description=description,
                                     )
                                 ],
                                 next_steps=[
@@ -177,10 +205,16 @@ def make_yara_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                                 details={"file": fpath.name, "rule": match.rule, "category": category},
                             )
                         )
-                        icon = _severity_icon(severity)
-                        results.append(f"{icon} {fpath.name} | {match.rule} | {description} | {severity} | {category}")
+                        icon = _severity_icon(sev_norm)
+                        results.append(f"{icon} {fpath.name} | {match.rule} | {description} | {sev_norm} | {category}")
                         total_matches += 1
-                        severity_counts[severity] = severity_counts.get(severity, 0) + 1
+                        severity_counts[sev_norm] = severity_counts.get(sev_norm, 0) + 1
+
+            if dest_dir:
+                dest_path = Path(client._safe_cli_path(dest_dir))
+                dest_path.mkdir(parents=True, exist_ok=True)
+                for fpath in files:
+                    shutil.copy2(fpath, dest_path / fpath.name)
 
             output: list[str] = []
             if total_matches > 0:
@@ -202,10 +236,8 @@ def make_yara_tools(client: TSharkClient) -> list[tuple[str, Any]]:
             if scan_errors:
                 output.append(f"{WARN} {scan_errors} exported file(s) could not be scanned; result is incomplete")
 
-            if use_temp:
-                output.append(f"\nExported files: {export_dir} (temporary)")
-            else:
-                output.append(f"\nExported files saved to: {export_dir}")
+            if dest_dir:
+                output.append(f"\nExported files saved to: {dest_dir}")
 
             finalize_findings("wireshark_yara_scan", pcap_file, findings, "yara_match")
             return envelope_response(
@@ -219,8 +251,8 @@ def make_yara_tools(client: TSharkClient) -> list[tuple[str, Any]]:
             )
 
         finally:
-            if use_temp and os.path.exists(export_dir):
-                shutil.rmtree(export_dir, ignore_errors=True)
+            if os.path.exists(staging_dir):
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
     return [
         ("wireshark_yara_scan", wireshark_yara_scan),

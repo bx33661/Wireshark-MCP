@@ -17,9 +17,10 @@ wireshark-mcp serve
 一旦配置，输入读取和输出写入都会受同一组根目录约束。建议把输入抓包以操作系统
 只读方式挂载，把结果放到另一个可写挂载点。边界检查前会解析软链接和 `..` 路径。
 
-受影响的工具包括实时抓包、对象/YARA 导出、合并、过滤保存、editcap 操作、帧提取
-和 text2pcap 导入。使用 `--profile analysis` 或 `--profile core` 可以从公开工具面
-彻底移除全部写文件工具。
+受影响的工具包括实时抓包、对象/YARA 导出、合并、过滤保存、editcap 操作、帧提取、
+案卷持久化与 text2pcap 导入。使用 `--profile analysis` 或 `--profile core` 可以从公开
+工具面移除实时抓包以及由调用方指定路径的抓包/导出写文件工具（`wireshark_case` 仍可用且
+受 `WIRESHARK_MCP_ALLOWED_DIRS` 约束，`wireshark_index` 只写服务器自己的索引缓存）。
 
 ## HTTP 与 SSE
 

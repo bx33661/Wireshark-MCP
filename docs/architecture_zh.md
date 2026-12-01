@@ -19,7 +19,7 @@ MCP 客户端
 
 ## MCP SDK 兼容性
 
-服务端使用稳定版 Python SDK 2.x（`mcp>=2.1.1,<3`），并继承 `MCPServer`。按照 v2 的要求，HTTP 监听参数在传输启动时传入；旧有 `--mount-path` CLI 参数会转换为明确的 SSE 与消息端点路径。协议模型在 Python 中使用 snake_case 属性，在线路 JSON 中仍使用 camelCase 别名。内存客户端测试会完成一次完整的 v2 协议协商，核对服务版本，并通过协议接口读取公开工具列表，不再依赖私有 manager。
+服务端使用稳定版 Python SDK 2.x（`mcp>=2.2.0,<3`），并继承 `MCPServer`。按照 v2 的要求，HTTP 监听参数在传输启动时传入；旧有 `--mount-path` CLI 参数会转换为明确的 SSE 与消息端点路径。协议模型在 Python 中使用 snake_case 属性，在线路 JSON 中仍使用 camelCase 别名。内存客户端测试会完成一次完整的 v2 协议协商，核对服务版本，并通过协议接口读取公开工具列表，不再依赖私有 manager。
 
 ## 主要模块
 
@@ -43,7 +43,7 @@ MCP 客户端
 工具列表会反复进入 MCP prompt 前缀，因此注册顺序必须稳定。`WiresharkMCP.add_tool` 会移除冗余 schema 标题、附加 annotations，并在工具进入管理器前排除当前 profile 不允许的条目。
 
 - `full`：全部工具
-- `analysis`：移除实时抓包与写文件操作
+- `analysis`：移除实时抓包与调用方指定路径的抓包/导出写文件操作（`wireshark_case` 和 `wireshark_index` 仍保留）
 - `core`：再移除解密、解析覆写和底层视图
 
 运行时 prompts 和协议推荐会按当前 profile 过滤；文档测试另行保证所有被提及的工具都存在于 full 目录中。

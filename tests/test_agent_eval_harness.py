@@ -151,3 +151,26 @@ def test_anchors_cover_headerless_cli_fields_follow_streams_and_cut_output() -> 
     assert MODULE._anchors(follow) == ([], [1])
     cut = '{"success":true,"data":"frame.number\\tdns.qry.name\\n\\"1\\"\\t\\"a\\"\\n\\"2\\"\\t\\"b'
     assert MODULE._anchors(cut) == ([1, 2], [])
+
+
+def test_eval_harness_sandbox_blocks_clustered_and_unauthorized_inputs(tmp_path: Path) -> None:
+    allowed = tmp_path / "ok.pcap"
+    allowed.write_bytes(b"pcap")
+    other = tmp_path / "secret.pcap"
+    other.write_bytes(b"secret")
+    meta = {"files": [str(allowed.resolve())]}
+
+    MODULE._validate_native_command(meta, ["tshark", "-n", "-r", str(allowed), "-T", "fields", "-e", "frame.number"])
+    MODULE._validate_native_command(meta, ["capinfos", "-c", str(allowed)])
+
+    for bad_cmd in (
+        ["tshark", "-qXlua_script:evil.lua", "-r", str(allowed)],
+        ["tshark", "-r", str(allowed), "-wout.pcap"],
+        ["tshark", "-r", str(allowed), "-o", "tls.debug_file:/tmp/pwn"],
+        ["tshark", "-r", str(other)],
+        ["tshark", "-Y", "dns"],
+        ["capinfos", str(other)],
+        ["capinfos", "-c"],
+    ):
+        with pytest.raises(SystemExit):
+            MODULE._validate_native_command(meta, bad_cmd)

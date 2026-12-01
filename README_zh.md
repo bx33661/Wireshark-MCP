@@ -50,6 +50,12 @@ Claude: [调用 wireshark_extract_dns_queries → wireshark_detect_dns_tunnel]
         "发现重复的高熵 DNS 查询，行为与隧道流量一致：..."
 ```
 
+### 4.1 新特性
+
+- **层级感知的入口引导与检测器校准。** `wireshark_open_file` 保留协议层次计数与主导负载协议（对 DoIP/UDS 等未预设协议引导直接取字段而非跑泛化攻击清单），按运行时可用性门控 `geoip`/`yara`，在 `wireshark_detect_exfiltration` 中如实展示 RFC1918 内网大流量，零样本下不再给出 `confirmed` 阴性结论，并区分单会话已解析 UDP 应用流与洪泛攻击。
+- **单遍 TCP 健康检查与更干净的返回信封。** `wireshark_analyze_tcp_health` 由 9 次进程合为单遍扫描（补充无 SYN、单向流与超 MSS 分段检查），`wireshark_quick_analysis` 直接输出 `-z expert` 频次，`TSharkClient` 自动剥离宿主机全局启动 `stderr` 噪声。
+- **索引 schema v2、extcap 后端与全面加固。** 抓包索引升级至 RFC-4180 引号 TSV（`SCHEMA_VERSION = 2`），新增 `WIRESHARK_MCP_CAPTURE_BACKEND=tshark` 支持 extcap 接口，按行结果改为连续前缀裁剪，强化路径/偏好/安装器/插件隔离与跨平台适配。完整说明见 [4.1.0 更新日志](changelog/4.1.0.md)。
+
 ### 4.0 新特性
 
 - **抓包索引。** 安装可选的 `[index]` 扩展后，`wireshark_index` 把抓包一次性解析进本地 DuckDB 文件。之后的 `wireshark_aggregate` 和 `wireshark_extract_fields` 直接读索引，结果与 tshark 完全一致：1 GB 上快 408 倍，10 GB 上 tshark 路径中途停止的问题也能答出。它还提供只读 SQL、多抓包集合、首次出现时间线、抓包/时间窗 diff 和 Parquet 导出。见 [抓包索引](docs/capture-index_zh.md)。
@@ -84,7 +90,7 @@ claude plugin install wireshark-mcp@wireshark-mcp
 
 **前置条件：** Python 3.10+ 和 [Wireshark](https://www.wireshark.org/)（`tshark` 需在 PATH 中）。
 
-Wireshark MCP 基于稳定版 MCP Python SDK 2.x（`mcp>=2.1.1,<3`）。
+Wireshark MCP 基于稳定版 MCP Python SDK 2.x（`mcp>=2.2.0,<3`）。
 
 ```sh
 pip install wireshark-mcp
@@ -106,7 +112,7 @@ wireshark-mcp install --client codex --scope project
 pip install 'wireshark-mcp[index]'
 ```
 
-容器镜像和插件路线不含扩展。所有设置、扩展和上限见 [配置参考](docs/configuration_zh.md)。
+容器镜像和插件路线默认包含 `[index]` 扩展（`geoip` 和 `yara` 仍为可选）。所有设置、扩展和上限见 [配置参考](docs/configuration_zh.md)。
 
 项目同时提供 MCP 与完整 TShark CLI 分析 Skill，见 [Skill 发现与使用指南](docs/skills_zh.md)。
 
@@ -125,7 +131,7 @@ pip install 'wireshark-mcp[index]'
 将发现写入 report.md。
 ```
 
-面对大抓包或多个相关抓包时，先建索引，并把调查记在案卷里：
+面对大抓包（约 20 MB 或 5 万帧以上）、同一文件 4 次以上全包聚合，或多个相关抓包时，先建索引并把调查记在案卷里（小抓包仅查 1–3 次直接调 `wireshark_aggregate` 更快）：
 
 ```
 用 wireshark_index 为 big.pcapng 建索引，然后用 wireshark_aggregate 和
@@ -175,7 +181,7 @@ wireshark-mcp serve --profile core
 
 运行时 prompts 和协议推荐会遵循当前 profile。静态指南可能介绍仅限 `full` 的流程，但打开抓包时，服务器不会推荐已被当前 profile 移除的工具。
 
-工具结果同样有上限，因为一条结果会在会话余下的全部轮次里一直留在上下文中。超过 8000 字符的输出会保留首尾并标注截断位置，其余部分请用工具自带的 `offset` / `limit` / `display_filter` 参数翻页。调整上限：
+工具结果同样有上限，因为一条结果会在会话余下的全部轮次里一直留在上下文中。超过 8000 字符的输出会被截断：结构化列表/字典按条目裁剪，按行输出保留连续前缀以便用 `offset` / `limit` / `display_filter` 无缺口翻页，单行长文本则保留首尾并标注截断位置。调整上限：
 
 ```bash
 export WIRESHARK_MCP_MAX_RESULT_CHARS=16000

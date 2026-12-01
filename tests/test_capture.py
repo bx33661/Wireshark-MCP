@@ -73,3 +73,45 @@ class TestFilterAndSave:
         assert "-r input.pcap" in result
         assert "-Y http" in result
         assert "-w output.pcap" in result
+
+
+class TestWiresharkCaptureTool:
+    @pytest.mark.asyncio
+    async def test_capture_tool_rejects_unbounded_and_finds_ring_files(self, tmp_path, mock_client) -> None:
+        import json
+
+        from mcp.server import MCPServer
+
+        from wireshark_mcp.tools.utility import register_utility_tools
+
+        mcp = MCPServer("test")
+        register_utility_tools(mcp, mock_client)
+
+        bad_res = await mcp.call_tool(
+            "wireshark_capture",
+            {
+                "interface": "eth0",
+                "output_file": str(tmp_path / "ring.pcapng"),
+                "duration_seconds": 0,
+                "packet_count": 0,
+                "ring_buffer": "filesize:1024,files:2",
+            },
+        )
+        bad_text = "".join(getattr(b, "text", "") for b in getattr(bad_res, "content", bad_res))
+        assert json.loads(bad_text)["error"]["type"] == "InvalidParameter"
+
+        ring_file = tmp_path / "ring_00001_20261201120000.pcapng"
+        ring_file.write_bytes(b"pcap")
+        ok_res = await mcp.call_tool(
+            "wireshark_capture",
+            {
+                "interface": "eth0",
+                "output_file": str(tmp_path / "ring.pcapng"),
+                "duration_seconds": 5,
+                "ring_buffer": "filesize:1024,files:2",
+            },
+        )
+        ok_text = "".join(getattr(b, "text", "") for b in getattr(ok_res, "content", ok_res))
+        parsed = json.loads(ok_text)
+        assert parsed["success"] is True
+        assert str(ring_file) in parsed["data"]

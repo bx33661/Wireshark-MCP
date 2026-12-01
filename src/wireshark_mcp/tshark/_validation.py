@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import tempfile
 from pathlib import Path, PureWindowsPath
@@ -11,7 +12,9 @@ from typing import Any
 logger = logging.getLogger("wireshark_mcp")
 
 _WINDOWS_RESERVED_NAMES = frozenset(
-    {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+    {"CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
 )
 
 
@@ -27,7 +30,7 @@ class ValidationMixin:
             return False
 
         normalized = filepath.replace("/", "\\")
-        if normalized.startswith(("\\\\.\\", "\\\\?\\")):
+        if normalized.startswith(("\\\\.\\", "\\\\?\\", "\\??\\")):
             return True
 
         path = PureWindowsPath(filepath)
@@ -40,13 +43,31 @@ class ValidationMixin:
                 return True
         return False
 
-    def _validate_file(self, filepath: str) -> dict[str, Any]:
-        """Validate file exists, is readable, and within allowed directories."""
-        if not filepath:
-            return {"success": False, "error": {"type": "InvalidParameter", "message": "File path cannot be empty"}}
+    @staticmethod
+    def _safe_cli_path(filepath: str) -> str:
+        """Expand '~' and prefix './' on leading '-' filenames so CLI tools treat them as paths."""
+        expanded = os.path.expanduser(filepath) if filepath.startswith("~") else filepath
+        if expanded.startswith("-"):
+            return os.path.join(".", expanded)
+        return expanded
 
-        if self._is_unsafe_windows_path(filepath):
-            return {
+    def _resolve_sandbox_path(
+        self,
+        raw_path: str,
+        *,
+        kind: str,
+        require_allowed_dirs: bool,
+        allow_root: bool = True,
+    ) -> tuple[Path | None, dict[str, Any] | None]:
+        """Validate path syntax and sandbox containment, returning ``(resolved_path, error_dict)``."""
+        if not raw_path or raw_path.strip() == "-":
+            return None, {
+                "success": False,
+                "error": {"type": "InvalidParameter", "message": f"{kind} cannot be empty or '-'"},
+            }
+
+        if self._is_unsafe_windows_path(raw_path):
+            return None, {
                 "success": False,
                 "error": {
                     "type": "InvalidParameter",
@@ -54,23 +75,58 @@ class ValidationMixin:
                 },
             }
 
-        try:
-            path = Path(filepath).resolve()
-        except OSError:
-            return {
-                "success": False,
-                "error": {"type": "InvalidParameter", "message": "File path could not be resolved"},
-            }
-
-        if self._allowed_dirs and not any(self._is_path_within(path, allowed) for allowed in self._allowed_dirs):
-            logger.warning("Path sandbox violation: %s", filepath)
-            return {
+        if require_allowed_dirs and not self._allowed_dirs:
+            logger.warning("Blocked file write because WIRESHARK_MCP_ALLOWED_DIRS is not configured")
+            return None, {
                 "success": False,
                 "error": {
                     "type": "PermissionDenied",
-                    "message": "Access denied: path is outside allowed directories",
+                    "message": (
+                        "File writes are disabled. Set WIRESHARK_MCP_ALLOWED_DIRS "
+                        "to one or more dedicated writable directories."
+                    ),
                 },
             }
+
+        try:
+            path = Path(raw_path).expanduser().resolve()
+        except (OSError, RuntimeError):
+            return None, {
+                "success": False,
+                "error": {"type": "InvalidParameter", "message": f"{kind} could not be resolved"},
+            }
+
+        if self._allowed_dirs:
+            contained = False
+            for allowed in self._allowed_dirs:
+                allowed_resolved = allowed.resolve()
+                if allow_root:
+                    if self._is_path_within(path, allowed_resolved):
+                        contained = True
+                        break
+                elif (
+                    path != allowed_resolved
+                    and self._is_path_within(path, allowed_resolved)
+                    and self._is_path_within(path.parent, allowed_resolved)
+                ):
+                    contained = True
+                    break
+            if not contained:
+                logger.warning("Path sandbox violation (%s): %s", kind, raw_path)
+                msg = (
+                    "Access denied: output path is outside allowed directories"
+                    if require_allowed_dirs
+                    else "Access denied: path is outside allowed directories"
+                )
+                return None, {"success": False, "error": {"type": "PermissionDenied", "message": msg}}
+
+        return path, None
+
+    def _validate_file(self, filepath: str) -> dict[str, Any]:
+        """Validate file exists, is readable, and within allowed directories."""
+        path, err = self._resolve_sandbox_path(filepath, kind="File path", require_allowed_dirs=False, allow_root=True)
+        if err is not None or path is None:
+            return err or {"success": False, "error": {"type": "InvalidParameter", "message": "Invalid file path"}}
 
         if not path.exists():
             return {"success": False, "error": {"type": "FileNotFound", "message": f"File not found: {filepath}"}}
@@ -110,48 +166,42 @@ class ValidationMixin:
             }
         return {"success": True}
 
-    def _validate_output_path(self, filepath: str) -> dict[str, Any]:
-        """Validate output file path is within allowed directories."""
-        if not filepath:
-            return {"success": False, "error": {"type": "InvalidParameter", "message": "Output path cannot be empty"}}
+    def _validate_output_dir(self, dirpath: str) -> dict[str, Any]:
+        """Validate output directory path is within allowed directories (may equal root)."""
+        path, err = self._resolve_sandbox_path(dirpath, kind="Output path", require_allowed_dirs=True, allow_root=True)
+        if err is not None or path is None:
+            return err or {"success": False, "error": {"type": "InvalidParameter", "message": "Invalid output path"}}
 
-        if self._is_unsafe_windows_path(filepath):
+        if path.exists() and not path.is_dir():
+            return {
+                "success": False,
+                "error": {"type": "InvalidParameter", "message": f"Output path is not a directory: {dirpath}"},
+            }
+        return {"success": True}
+
+    def _validate_output_path(self, filepath: str) -> dict[str, Any]:
+        """Validate output file/prefix path is strictly inside an allowed directory and not an existing dir."""
+        if filepath and filepath.endswith(("/", "\\")):
             return {
                 "success": False,
                 "error": {
                     "type": "InvalidParameter",
-                    "message": "Windows device paths, reserved names, and alternate data streams are not allowed",
+                    "message": "Output path must be a file path or filename prefix, not a directory",
                 },
             }
 
-        if not self._allowed_dirs:
-            logger.warning("Blocked file write because WIRESHARK_MCP_ALLOWED_DIRS is not configured")
+        path, err = self._resolve_sandbox_path(
+            filepath, kind="Output path", require_allowed_dirs=True, allow_root=False
+        )
+        if err is not None or path is None:
+            return err or {"success": False, "error": {"type": "InvalidParameter", "message": "Invalid output path"}}
+
+        if path.is_dir():
             return {
                 "success": False,
                 "error": {
-                    "type": "PermissionDenied",
-                    "message": (
-                        "File writes are disabled. Set WIRESHARK_MCP_ALLOWED_DIRS "
-                        "to one or more dedicated writable directories."
-                    ),
-                },
-            }
-
-        try:
-            path = Path(filepath).resolve()
-        except OSError:
-            return {
-                "success": False,
-                "error": {"type": "InvalidParameter", "message": "Output path could not be resolved"},
-            }
-
-        if not any(self._is_path_within(path, allowed) for allowed in self._allowed_dirs):
-            logger.warning("Output path sandbox violation: %s", filepath)
-            return {
-                "success": False,
-                "error": {
-                    "type": "PermissionDenied",
-                    "message": "Access denied: output path is outside allowed directories",
+                    "type": "InvalidParameter",
+                    "message": f"Output path cannot be an existing directory: {filepath}",
                 },
             }
 

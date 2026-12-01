@@ -776,3 +776,237 @@ async def test_extract_fields_falls_back_when_the_index_cannot_answer(merged_cap
     store._version = "TShark (Wireshark) 0.0.0"  # index built by a different tshark
     result = await _call(mcp, "wireshark_extract_fields", {"pcap_file": merged_capture, "fields": "ip.src"})
     assert "coverage" not in result
+
+
+@pytest.mark.asyncio
+async def test_index_validates_empty_and_disallowed_paths_and_export_names(tmp_path: Path) -> None:
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    outside = tmp_path / "secret.pcap"
+    outside.write_bytes(b"")
+
+    client = TSharkClient(allowed_dirs=[str(allowed)])
+    store = CaptureIndexStore(client, index_dir=tmp_path / "index")
+    mcp = MCPServer("sandboxed")
+    register_index_tools(mcp, client, store)
+
+    empty = await _call(mcp, "wireshark_index", {"pcap_file": "   "})
+    assert empty["success"] is False
+    assert empty["error"]["type"] == "InvalidParameter"
+
+    for action in ("status", "drop"):
+        denied = await _call(mcp, "wireshark_index", {"pcap_file": str(outside), "action": action})
+        assert denied["success"] is False
+        assert denied["error"]["type"] == "PermissionDenied"
+
+    from wireshark_mcp.index.store import CaptureIndexError
+
+    for bad_name in ("../escape", "sub/dir", "..", ".hidden"):
+        with pytest.raises(CaptureIndexError) as exc_info:
+            store.export_parquet([], "TRUE", [], bad_name, timeout=5)
+        assert exc_info.value.error_type == "InvalidParameter"
+
+
+def test_filter_sql_wave2_equivalence_edges() -> None:
+    from wireshark_mcp.index.filter_sql import UnsupportedFilter, translate_filter
+
+    # Backslash / comma / empty string / ambiguous field fallback
+    assert translate_filter('http.host == "a\\"b"', COLUMNS, PROTOCOLS).params == ['a"b']
+    for bad_str in (
+        'http.host == ""',
+        'http.host == "a,b"',
+        'http.host == "a\\\\b"',
+        'http.host contains ""',
+        'http.host contains "a,b"',
+        'http.host contains "a\\\\b"',
+    ):
+        with pytest.raises(UnsupportedFilter):
+            translate_filter(bad_str, COLUMNS, PROTOCOLS)
+    with pytest.raises(UnsupportedFilter):
+        translate_filter(
+            'http.content_type == "text/plain"',
+            COLUMNS,
+            PROTOCOLS,
+            ambiguous_fields={"http.content_type"},
+        )
+
+    # Literal kind strictness, IPv4 canonical check, uppercase protocol
+    for unsupported in (
+        'ip.src == "10.0.0.1"',
+        'tcp.dstport == "80"',
+        "http.host == example.com",
+        "ip.src == 999.999.999.999",
+        "ip.src == 010.0.0.1",
+        "DNS",
+    ):
+        with pytest.raises(UnsupportedFilter):
+            translate_filter(unsupported, COLUMNS, PROTOCOLS)
+
+    # Exact nanosecond comparison (double precision would conflate .123456788 and .123456789)
+    rows = [
+        {"frame.number": "1", "frame.time_epoch": "1700000000.123456788", "http.user_agent": ""},
+        {"frame.number": "2", "frame.time_epoch": "1700000000.123456789"},
+    ]
+    assert _evaluate("frame.time_epoch == 1700000000.123456789", rows) == [2]
+    # Present-empty vs absent presence check
+    assert _evaluate("http.user_agent", rows) == [1]
+
+
+@needs_tshark
+@pytest.mark.asyncio
+async def test_index_roundtrips_quotes_and_present_empty_fields(tmp_path: Path) -> None:
+    from fixtures.generate_pcaps import make_ethernet_frame, make_pcap_header, make_pcap_packet, make_tcp_packet
+
+    from wireshark_mcp.tools.extract import register_extract_tools
+
+    pcap = tmp_path / "http_edges.pcap"
+    data = bytearray(make_pcap_header())
+    payloads = [
+        b'GET /1 HTTP/1.1\r\nHost: a.test\r\nUser-Agent: "MyAgent"\r\nContent-Type: text/plain; charset="utf-8"\r\n\r\n',
+        b"GET /2 HTTP/1.1\r\nHost: a.test\r\nUser-Agent:\r\n\r\n",
+        b"GET /3 HTTP/1.1\r\nHost: a.test\r\n\r\n",
+    ]
+    for idx, payload in enumerate(payloads):
+        pkt = make_tcp_packet("10.0.0.1", "10.0.0.2", 40000 + idx, 80, flags=0x18, payload=payload)
+        data.extend(make_pcap_packet(make_ethernet_frame(pkt), sec=100 + idx))
+    pcap.write_bytes(data)
+
+    client = TSharkClient()
+    store = CaptureIndexStore(client, index_dir=tmp_path / "index")
+    indexed = MCPServer("indexed")
+    register_index_tools(indexed, client, store)
+    register_stats_tools(indexed, client, store)
+    register_extract_tools(indexed, client, store)
+    plain = MCPServer("plain")
+    register_stats_tools(plain, client)
+    register_extract_tools(plain, client)
+
+    built = await _call(indexed, "wireshark_index", {"pcap_file": str(pcap)})
+    assert built["success"] is True, built
+    assert built["coverage"]["status"] == "complete"
+
+    agg_args = {"pcap_file": str(pcap), "display_filter": "http", "group_by": "http.user_agent"}
+    idx_agg = await _call(indexed, "wireshark_aggregate", agg_args)
+    raw_agg = await _call(plain, "wireshark_aggregate", agg_args)
+    assert idx_agg["data"] == raw_agg["data"]
+
+    # Both presence and value extraction must distinguish present-empty from absent identically to tshark.
+    idx_ext = await _call(
+        indexed,
+        "wireshark_extract_fields",
+        {"pcap_file": str(pcap), "fields": "frame.number,http.user_agent", "display_filter": "http.user_agent"},
+    )
+    raw_ext = await _call(
+        plain,
+        "wireshark_extract_fields",
+        {"pcap_file": str(pcap), "fields": "frame.number,http.user_agent", "display_filter": "http.user_agent"},
+    )
+    assert idx_ext["data"] == raw_ext["data"]
+
+
+@needs_tshark
+@pytest.mark.asyncio
+async def test_index_handles_truncated_captures_honestly(pcap_fixtures: dict[str, str], tmp_path: Path) -> None:
+    import struct
+
+    from fixtures.generate_pcaps import make_ethernet_frame, make_pcap_header, make_tcp_packet
+
+    indexed, _, _ = _servers(tmp_path)
+    trunc_pcap = pcap_fixtures["truncated"]
+
+    built = await _call(indexed, "wireshark_index", {"pcap_file": trunc_pcap})
+    assert built["success"] is True, built
+    assert built["coverage"]["status"] == "partial"
+    assert any("truncated" in w.lower() for w in built.get("warnings", []))
+
+    agg = await _call(indexed, "wireshark_aggregate", {"pcap_file": trunc_pcap})
+    assert agg["success"] is True, agg
+    assert agg["coverage"]["status"] == "partial"
+    assert agg.get("truncated") is True
+
+    # Zero-packet short-read (header written, 0 packet rows before EOF) must fail instead of indexing 0 packets.
+    zero_trunc = tmp_path / "zero_short.pcap"
+    frame = make_ethernet_frame(make_tcp_packet("10.0.0.1", "10.0.0.2", 1234, 80, flags=0x02))
+    raw = bytearray(make_pcap_header())
+    raw.extend(struct.pack("<IIII", 1000, 0, len(frame), len(frame)))
+    raw.extend(frame[:10])
+    zero_trunc.write_bytes(raw)
+
+    failed = await _call(indexed, "wireshark_index", {"pcap_file": str(zero_trunc)})
+    assert failed["success"] is False
+    assert failed["error"]["type"] == "ExecutionError"
+
+
+@needs_tshark
+@pytest.mark.asyncio
+async def test_pushdown_zero_matches_and_sql_cell_bounds_and_tunnel_icmp_flows(
+    merged_capture: str, layered_capture: str, tmp_path: Path
+) -> None:
+    import struct
+
+    from fixtures.generate_pcaps import (
+        _checksum,
+        make_ethernet_frame,
+        make_ipv4_packet,
+        make_pcap_header,
+        make_pcap_packet,
+        make_tcp_packet,
+    )
+
+    indexed, _, _ = _servers(tmp_path)
+    await _call(indexed, "wireshark_index", {"pcap_file": merged_capture})
+
+    # Zero-match aggregate pushdown returns empty groups list (not [{"key": {}, "count": 0}])
+    zero = await _call(
+        indexed,
+        "wireshark_aggregate",
+        {"pcap_file": merged_capture, "display_filter": "ip.src == 203.0.113.250"},
+    )
+    assert zero["coverage"]["source"] == "index"
+    assert zero["coverage"]["pushdown"] is True
+    assert zero["data"]["matched_packets"] == 0
+    assert zero["data"]["groups"] == []
+
+    # Oversized SQL string cell is bounded cleanly with truncated=True
+    big_sql = await _call(
+        indexed,
+        "wireshark_index",
+        {"pcap_file": merged_capture, "action": "query", "sql": "SELECT repeat('A', 100000) AS big"},
+    )
+    assert big_sql["success"] is True
+    assert len(big_sql["data"]["rows"][0][0]) == 65_536
+    assert big_sql["truncated"] is True
+
+    # Tunneled IP-in-IP resolves innermost endpoints in flows
+    await _call(indexed, "wireshark_index", {"pcap_file": layered_capture})
+    tunnel_flows = await _call(
+        indexed,
+        "wireshark_index",
+        {"pcap_file": layered_capture, "action": "query", "sql": "SELECT src, dst, dport FROM flows ORDER BY stream"},
+    )
+    assert ["10.9.9.1", "10.9.9.2", 443] in tunnel_flows["data"]["rows"]
+
+    # ICMP Destination Unreachable quoting an inner TCP header must not join TCP flows
+    icmp_pcap = tmp_path / "icmp_error.pcap"
+    syn_ip = make_tcp_packet("10.0.0.1", "10.0.0.2", 40000, 80, flags=0x02)
+    quoted = syn_ip[:28]  # IPv4 header (20B) + first 8 bytes of TCP header
+    icmp_no_cs = struct.pack("!BBHI", 3, 1, 0, 0) + quoted
+    icmp_pkt = struct.pack("!BBHI", 3, 1, _checksum(icmp_no_cs), 0) + quoted
+    buf = bytearray(make_pcap_header())
+    buf.extend(make_pcap_packet(make_ethernet_frame(syn_ip), sec=10))
+    buf.extend(make_pcap_packet(make_ethernet_frame(make_ipv4_packet("198.51.100.1", "10.0.0.1", 1, icmp_pkt)), sec=11))
+    icmp_pcap.write_bytes(buf)
+
+    await _call(indexed, "wireshark_index", {"pcap_file": str(icmp_pcap)})
+    flows_res = await _call(
+        indexed,
+        "wireshark_index",
+        {"pcap_file": str(icmp_pcap), "action": "query", "sql": "SELECT src, dst, packets FROM flows"},
+    )
+    assert flows_res["data"]["rows"] == [["10.0.0.1", "10.0.0.2", 1]]
+    pkt_res = await _call(
+        indexed,
+        "wireshark_index",
+        {"pcap_file": str(icmp_pcap), "action": "query", "sql": "SELECT frame, src, transport FROM pkt ORDER BY frame"},
+    )
+    assert pkt_res["data"]["rows"] == [[1, "10.0.0.1", "tcp"], [2, "198.51.100.1", None]]

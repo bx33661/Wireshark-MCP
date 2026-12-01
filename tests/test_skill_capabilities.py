@@ -380,3 +380,104 @@ def test_real_batch_and_pipefail_pipeline(tmp_path: Path) -> None:
         [BASH, "-c", pipeline, "pipeline", str(capture)], capture_output=True, text=True, check=True, timeout=15
     )
     assert sum(int(line.split()[0]) for line in result.stdout.splitlines()) == 27
+
+
+def test_skill_scripts_use_create_no_window_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    popen_calls: list[dict[str, object]] = []
+    run_calls: list[dict[str, object]] = []
+
+    class FakePopen:
+        returncode = 0
+        stdout = io.BytesIO(b"ok\n")
+        stderr = io.BytesIO(b"")
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self) -> int:
+            return 0
+
+        def kill(self) -> None:
+            pass
+
+    def fake_popen(*_args, **kwargs):
+        popen_calls.append(kwargs)
+        return FakePopen()
+
+    def fake_run(argv, **_kwargs):
+        run_calls.append(_kwargs)
+        flag = argv[1]
+        stdout_map = {
+            "--version": b"TShark 4.6.0\n",
+            "--help": b"  -n  disable name resolution\n",
+            "-G": b"  -G fields\n",
+            "-z": b"  io,phs\n",
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout_map[flag], stderr=b"")
+
+    for mod in (RUNNER, INVENTORY):
+        monkeypatch.setattr(mod.sys, "platform", "win32")
+        monkeypatch.setattr(mod.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+
+    monkeypatch.setattr(RUNNER.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(INVENTORY.subprocess, "run", fake_run)
+
+    execution = RUNNER.run_bounded(["tshark", "-v"], io.BytesIO(), io.BytesIO(), timeout=5, budget=1024)
+    assert execution["status"] == "completed"
+    assert popen_calls and popen_calls[0]["creationflags"] == 0x08000000
+
+    inventory = INVENTORY.collect("tshark")
+    assert inventory["options"] == ["-n"]
+    assert run_calls and all(call["creationflags"] == 0x08000000 for call in run_calls)
+
+
+@pytest.mark.parametrize(
+    "bad_tail",
+    [
+        ["-qXlua_script:evil.lua"],
+        ["-qwout.pcap"],
+        ["-qi", "en0"],
+        ["--export-object=http,out"],
+        ["--read-fi", "/etc/passwd"],
+        ["-otls.debug_file:/tmp/pwn.log"],
+        ["-o", "tls.keylog_file:/etc/passwd"],
+        ["-o", 'uat:80211_keys:"wpa-pwd","x"'],
+    ],
+)
+def test_runner_blocks_clustered_abbreviated_and_dangerous_pref_args(bad_tail: list[str]) -> None:
+    with pytest.raises(ValueError):
+        RUNNER.validate_args(bad_tail)
+
+
+def test_runner_detects_clustered_c_and_error_priority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert RUNNER._inspect_tail_args(["-qc", "5"]) is True
+    assert RUNNER._inspect_tail_args(["-qc5"]) is True
+    assert RUNNER._inspect_tail_args(["-Y", "dns", "-T", "fields", "-e", "dns.qry.name"]) is False
+
+    # Non-zero exit or I/O error takes priority properly and kills on exception.
+    r = RUNNER.run_bounded(
+        [sys.executable, "-c", "import sys; sys.stderr.write('boom'); sys.exit(2)"],
+        io.BytesIO(),
+        io.BytesIO(),
+        timeout=5,
+        budget=1024,
+    )
+    assert r["status"] == "error"
+    assert r["returncode"] == 2
+
+    BATCH = _module("batch_tshark", CLI / "scripts/batch_tshark.py")
+    cap = tmp_path / "sample.pcap"
+    cap.write_bytes(b"abc")
+    out = tmp_path / "out"
+    monkeypatch.setattr(
+        BATCH.run_tshark,
+        "execute",
+        lambda *_a, **_k: {
+            "execution": {"status": "completed", "returncode": 0},
+            "coverage": {"status": "partial"},
+            "input_changed": True,
+        },
+    )
+    entry = BATCH.run_one(1, cap, out, tshark="tshark", limits={"timeout": 5, "budget": 1024, "tail": []})
+    assert entry["status"] == "error"
+    assert entry["input_changed"] is True

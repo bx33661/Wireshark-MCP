@@ -46,6 +46,7 @@ class MockTSharkClient(TSharkClient):
         # Line capping is applied by the runner rather than argv, so tests that need to
         # assert a caller's `limit` reached tshark have to read it from here.
         self._last_limit_lines: int = 0
+        self._last_offset_lines: int = 0
         # Every command, in order. Tools that make several tshark passes (a request plus
         # its response, a summary plus a breakout) would otherwise only expose the last.
         self._commands: list[list[str]] = []
@@ -81,6 +82,12 @@ class MockTSharkClient(TSharkClient):
             return super()._validate_output_path(filepath)
         return {"success": True}
 
+    def _validate_output_dir(self, dirpath: str) -> dict[str, Any]:
+        """Allow directory checks in mock mode unless a path sandbox is configured."""
+        if self._allowed_dirs:
+            return super()._validate_output_dir(dirpath)
+        return {"success": True}
+
     @staticmethod
     def _tool_is_available(tool_path: str | None) -> bool:
         """Treat any configured mock command name as available."""
@@ -96,6 +103,7 @@ class MockTSharkClient(TSharkClient):
     ) -> str:
         self._last_cmd = cmd
         self._last_limit_lines = limit_lines
+        self._last_offset_lines = offset_lines
         self._last_stream_limit = stream_limit
         self._commands.append(list(cmd))
         # Mirror the real client's contract: always return a success envelope.

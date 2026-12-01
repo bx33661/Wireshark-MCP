@@ -479,9 +479,7 @@ class TestIoGraphFilterConsolidation:
             )
         )
         assert result["success"]
-        assert '"tcp"' in result["data"]
-        assert '"dns"' in result["data"]
-        assert "io,stat,2" in result["data"]
+        assert "io,stat,2,tcp,dns" in result["data"]
 
     @pytest.mark.asyncio
     async def test_no_filters_uses_the_plain_command(self, mock_client: MockTSharkClient) -> None:

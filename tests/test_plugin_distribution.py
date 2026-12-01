@@ -25,7 +25,19 @@ def test_both_clients_expose_same_source_version_and_skills():
 
     assert result["version"] == __version__
     assert result["skills"] == ["tshark-cli-analysis", "wireshark-traffic-analysis"]
-    assert "WIRESHARK_MCP_ALLOWED_DIRS" in result["codex_launcher"]["env_vars"]
+    for launcher in (result["codex_launcher"], result["claude_launcher"]):
+        assert "--no-env-file" in launcher["args"]
+    for var in (
+        "WIRESHARK_MCP_ALLOWED_DIRS",
+        "WIRESHARK_MCP_INDEX_DIR",
+        "WIRESHARK_MCP_INDEX_TIMEOUT",
+        "WIRESHARK_MCP_AGGREGATE_SCAN_LIMIT",
+        "WIRESHARK_MCP_AGGREGATE_TIMEOUT",
+        "GEOIP_DB_PATH",
+    ):
+        assert var in result["codex_launcher"]["env_vars"]
+    assert result["claude_launcher"]["env"]["UV_PROJECT_ENVIRONMENT"] == "${CLAUDE_PLUGIN_ROOT}/.venv"
+    assert result["claude_launcher"]["env"]["PYTHONHOME"] == ""
 
 
 def test_clean_plugin_archive_contains_runtime_and_no_developer_environment(tmp_path):

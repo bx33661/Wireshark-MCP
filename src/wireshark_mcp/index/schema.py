@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Final, Literal
 
-SCHEMA_VERSION: Final = 1
+SCHEMA_VERSION: Final = 2
 
 FieldKind = Literal["number", "bool", "ipv4", "ipv6", "mac", "string"]
 
