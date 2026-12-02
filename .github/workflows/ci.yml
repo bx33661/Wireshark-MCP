@@ -114,10 +114,16 @@ jobs:
       run: |
         sudo apt-get update
         sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
-        if [ -f /etc/apparmor.d/usr.bin.tshark ] && command -v apparmor_parser >/dev/null 2>&1; then
-          sudo mkdir -p /etc/apparmor.d/local
-          printf '%s/** r,\n' "$GITHUB_WORKSPACE" | sudo tee -a /etc/apparmor.d/local/usr.bin.tshark >/dev/null
-          sudo apparmor_parser -r /etc/apparmor.d/usr.bin.tshark
+        if PATH="$PATH:/usr/sbin:/sbin" command -v apparmor_parser >/dev/null 2>&1; then
+          for profile in /etc/apparmor.d/tshark /etc/apparmor.d/usr.bin.tshark; do
+            if [ -f "$profile" ]; then
+              profile_name="$(basename "$profile")"
+              sudo mkdir -p /etc/apparmor.d/local
+              printf '%s/** rw,\n' "$GITHUB_WORKSPACE" | sudo tee -a "/etc/apparmor.d/local/${profile_name}" >/dev/null
+              sudo apparmor_parser -r "$profile"
+              echo "Updated AppArmor local override for $profile"
+            fi
+          done
         fi
         tshark -v
 
