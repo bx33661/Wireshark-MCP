@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import re
 import shutil
 import time
@@ -255,7 +256,17 @@ class TestCapabilities:
         monkeypatch.setattr("wireshark_mcp.toolchain.sys.platform", "linux")
         non_exec = tmp_path / "dumpcap"
         non_exec.write_text("#!/bin/sh\n", encoding="utf-8")
-        non_exec.chmod(0)
+        if os.name == "nt":
+            orig_access = os.access
+            target = os.path.normcase(str(non_exec))
+            monkeypatch.setattr(
+                "wireshark_mcp.toolchain.os.access",
+                lambda path, mode: (
+                    False if os.path.normcase(str(path)) == target and bool(mode & os.X_OK) else orig_access(path, mode)
+                ),
+            )
+        else:
+            non_exec.chmod(0)
 
         assert TSharkClient._tool_is_available(str(non_exec)) is False
 
@@ -911,7 +922,7 @@ class TestWave1SandboxCacheStreamingAndNative:
         assert client._is_unsafe_windows_path(r"C:\safe\CONOUT$.txt")
         assert client._is_unsafe_windows_path(r"\??\C:\Windows\System32")
 
-        assert client._safe_cli_path("-evil.pcap") == "./-evil.pcap"
+        assert client._safe_cli_path("-evil.pcap") == os.path.join(".", "-evil.pcap")
         assert not client._validate_file("-")["success"]
 
     def test_redact_command_and_diagnostics_cover_all_keylogs_and_uats(self) -> None:
@@ -955,6 +966,9 @@ class TestWave1SandboxCacheStreamingAndNative:
 
         monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
         client = TSharkClient(allowed_dirs=[str(tmp_path)])
+        client._tool_paths["tshark"] = client._tool_paths.get("tshark") or "tshark"
+        client._tool_paths["editcap"] = client._tool_paths.get("editcap") or "editcap"
+        monkeypatch.setattr(client, "_tool_is_available", lambda path: bool(path))
 
         for _ in range(2):
             await client.filter_and_save(str(cap), str(out_pcap), "tcp")
@@ -963,7 +977,7 @@ class TestWave1SandboxCacheStreamingAndNative:
         read_cmd = [client.tshark_path, "-r", str(out_pcap), "-T", "fields"]
         await client._run_command(read_cmd)
         assert client._cache.get(str(out_pcap), read_cmd) == "ok"
-        await client.editcap_trim(str(cap), str(out_pcap))
+        assert json.loads(await client.editcap_trim(str(cap), str(out_pcap)))["success"] is True
         assert client._cache.get(str(out_pcap), read_cmd) is None
 
     def test_result_cache_keylog_invalidation_and_utf8_ttl_eviction(self, tmp_path: Path) -> None:

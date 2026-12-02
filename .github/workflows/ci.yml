@@ -114,6 +114,11 @@ jobs:
       run: |
         sudo apt-get update
         sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
+        if [ -f /etc/apparmor.d/usr.bin.tshark ] && command -v apparmor_parser >/dev/null 2>&1; then
+          sudo mkdir -p /etc/apparmor.d/local
+          printf '%s/** r,\n' "$GITHUB_WORKSPACE" | sudo tee -a /etc/apparmor.d/local/usr.bin.tshark >/dev/null
+          sudo apparmor_parser -r /etc/apparmor.d/usr.bin.tshark
+        fi
         tshark -v
 
     - name: Run Linux TShark integration smoke tests

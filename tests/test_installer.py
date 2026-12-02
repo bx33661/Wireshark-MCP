@@ -581,7 +581,17 @@ class TestPlatformConfigs:
         monkeypatch.setattr("wireshark_mcp.installer._detection.sys.platform", "linux")
         bad_tshark = tmp_path / "tshark"
         bad_tshark.write_text("#!/bin/sh\n", encoding="utf-8")
-        bad_tshark.chmod(0)
+        if os.name == "nt":
+            orig_access = os.access
+            target = os.path.normcase(str(bad_tshark))
+            monkeypatch.setattr(
+                "wireshark_mcp.toolchain.os.access",
+                lambda path, mode: (
+                    False if os.path.normcase(str(path)) == target and bool(mode & os.X_OK) else orig_access(path, mode)
+                ),
+            )
+        else:
+            bad_tshark.chmod(0)
 
         monkeypatch.setenv("WIRESHARK_MCP_TSHARK_PATH", str(bad_tshark))
         monkeypatch.setenv("PATH", "")
@@ -590,7 +600,17 @@ class TestPlatformConfigs:
     def test_doctor_warns_on_non_executable_env_override_and_notes_extcap(self, tmp_path, monkeypatch, capsys):
         bad_dumpcap = tmp_path / "dumpcap"
         bad_dumpcap.write_text("#!/bin/sh\n", encoding="utf-8")
-        bad_dumpcap.chmod(0)
+        if os.name == "nt":
+            orig_access = os.access
+            target = os.path.normcase(str(bad_dumpcap))
+            monkeypatch.setattr(
+                "wireshark_mcp.toolchain.os.access",
+                lambda path, mode: (
+                    False if os.path.normcase(str(path)) == target and bool(mode & os.X_OK) else orig_access(path, mode)
+                ),
+            )
+        else:
+            bad_dumpcap.chmod(0)
         monkeypatch.setattr("wireshark_mcp.toolchain.sys.platform", "linux")
         monkeypatch.setenv("WIRESHARK_MCP_DUMPCAP_PATH", str(bad_dumpcap))
         monkeypatch.delenv("WIRESHARK_MCP_CAPTURE_BACKEND", raising=False)
