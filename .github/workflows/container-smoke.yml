@@ -9,6 +9,7 @@ on:
       - pyproject.toml
       - .github/workflows/container-smoke.yml
       - .github/workflows/publish-container.yml
+      - scripts/smoke_container.py
   workflow_dispatch:
 
 permissions:
@@ -61,3 +62,8 @@ jobs:
           docker run --rm --platform "$PLATFORM" --entrypoint tshark wireshark-mcp:ci --version
           docker run --rm --platform "$PLATFORM" --entrypoint python wireshark-mcp:ci -c "import duckdb"
           test "$(docker run --rm --platform "$PLATFORM" --entrypoint id wireshark-mcp:ci -u)" = "10001"
+
+      - name: Run end-to-end Streamable HTTP container smoke test
+        env:
+          PLATFORM: linux/${{ matrix.arch }}
+        run: python3 scripts/smoke_container.py --image wireshark-mcp:ci --platform "$PLATFORM" --timeout 90

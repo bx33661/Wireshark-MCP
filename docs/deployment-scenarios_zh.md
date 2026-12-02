@@ -39,27 +39,29 @@ ssh -L 8080:127.0.0.1:8080 user@analysis-host
 
 ## 容器
 
+本机桌面或 CLI 分析建议优先使用原生的 `brew`、`pip` 或 `uvx`（stdio 模式），无需做宿主机到容器的路径映射，也能直接使用本机实时抓包。容器镜像主要面向远程 Streamable HTTP 分析主机、Kubernetes/自动化流水线，或用于隔离不可信/恶意 PCAP 样本分析。
+
 从 GitHub Container Registry 拉取官方多平台镜像：
 
 ```sh
 docker pull ghcr.io/bx33661/wireshark-mcp:4.1.0
 ```
 
-只读挂载抓包并限制允许访问的目录：
+只读挂载抓包目录（镜像已默认设置 `WIRESHARK_MCP_ALLOWED_DIRS=/captures,/results`）：
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \
   -v "$PWD/captures:/captures:ro" \
   -v "$PWD/results:/results" \
-  -e WIRESHARK_MCP_ALLOWED_DIRS=/captures,/results \
   ghcr.io/bx33661/wireshark-mcp:4.1.0
 ```
 
-镜像默认以非 root 用户运行，通过 8080 端口提供 Streamable HTTP，并使用
-`analysis` profile。需要修改启动方式时，可在镜像名后追加 `serve` 参数。
+镜像默认以非 root 用户（`uid=10001`）运行，通过 8080 端口提供 Streamable HTTP，并使用
+`analysis` profile；读写路径默认已收敛在 `/captures,/results` 沙箱内。只有在需要收窄或调整范围时（例如纯只读模式下仅允许 `/captures`），才需要额外传入 `-e WIRESHARK_MCP_ALLOWED_DIRS=...`。需要修改服务端启动参数时，可在镜像名后追加 `serve` 参数。
 
 默认优先离线 PCAP 分析。实时抓包需要显式配置网卡和容器 capability。
-不需要任何写文件工具时，移除 results 挂载并使用 `core` profile。
+不需要任何写文件工具时，移除 results 挂载、设置 `-e WIRESHARK_MCP_ALLOWED_DIRS=/captures`
+并使用 `core` profile。
 
 `wireshark_case` 把案卷存放在第一个可写的允许目录下，所以上例中案卷写到
 `/results/.wireshark-mcp-cases`，不会落到只读的 `/captures`。如需换位置，把
@@ -73,12 +75,10 @@ docker run --rm -p 127.0.0.1:8080:8080 \
   -v "$PWD/captures:/captures:ro" \
   -v "$PWD/results:/results" \
   -v wireshark-index:/index \
-  -e WIRESHARK_MCP_ALLOWED_DIRS=/captures,/results \
   ghcr.io/bx33661/wireshark-mcp:4.1.0
 ```
 
-写文件工具只有在 `WIRESHARK_MCP_ALLOWED_DIRS` 指向现有目录后才可运行；一旦配置，
-读取路径也会受同一组根目录约束。依赖导出、抓包、合并或编辑文件的自动化在升级前，
+覆盖 `WIRESHARK_MCP_ALLOWED_DIRS` 时，如需启用写文件工具，请确保其指向已存在的目录；读写路径均受同一组根目录约束。依赖导出、抓包、合并或编辑文件的自动化在升级前，
 请阅读 [3.0 安全迁移指南](security-hardening-v3_zh.md)。
 
 ## WSL

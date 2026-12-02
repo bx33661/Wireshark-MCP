@@ -39,10 +39,10 @@ jobs:
       run: python scripts/check_plugin_package.py
 
     - name: Ruff lint
-      run: ruff check src/ tests/ scripts/sync_skills.py scripts/evaluate_agent_traffic.py scripts/compare_agent_traffic.py scripts/check_skill_package.py scripts/check_skill_installation.py scripts/check_agent_matrix.py scripts/check_plugin_package.py scripts/smoke_plugin_runtime.py scripts/benchmark_capture_index.py skills/tshark-cli-analysis/scripts/
+      run: ruff check src/ tests/ scripts/sync_skills.py scripts/evaluate_agent_traffic.py scripts/compare_agent_traffic.py scripts/check_skill_package.py scripts/check_skill_installation.py scripts/check_agent_matrix.py scripts/check_plugin_package.py scripts/smoke_container.py scripts/smoke_plugin_runtime.py scripts/benchmark_capture_index.py skills/tshark-cli-analysis/scripts/
 
     - name: Ruff format check
-      run: ruff format --check src/ tests/ scripts/sync_skills.py scripts/evaluate_agent_traffic.py scripts/compare_agent_traffic.py scripts/check_skill_package.py scripts/check_skill_installation.py scripts/check_agent_matrix.py scripts/check_plugin_package.py scripts/smoke_plugin_runtime.py scripts/benchmark_capture_index.py skills/tshark-cli-analysis/scripts/
+      run: ruff format --check src/ tests/ scripts/sync_skills.py scripts/evaluate_agent_traffic.py scripts/compare_agent_traffic.py scripts/check_skill_package.py scripts/check_skill_installation.py scripts/check_agent_matrix.py scripts/check_plugin_package.py scripts/smoke_container.py scripts/smoke_plugin_runtime.py scripts/benchmark_capture_index.py skills/tshark-cli-analysis/scripts/
 
     - name: Type check
       run: mypy --package wireshark_mcp --ignore-missing-imports --no-namespace-packages

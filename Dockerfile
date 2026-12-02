@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-trixie
 
 ARG WIRESHARK_MCP_VERSION=4.1.0
 
@@ -10,6 +10,7 @@ LABEL org.opencontainers.image.title="Wireshark MCP" \
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    WIRESHARK_MCP_ALLOWED_DIRS=/captures,/results \
     WIRESHARK_MCP_INDEX_DIR=/index
 
 RUN apt-get update \

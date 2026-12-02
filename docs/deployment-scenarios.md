@@ -39,28 +39,33 @@ and 3.0 refuses a non-loopback bind unless `--allow-insecure-http` is supplied.
 
 ## Containers
 
+For local desktop or CLI analysis, prefer native `brew`, `pip`, or `uvx` over stdio—there is no host-to-container path translation and live interface capture works natively. Use the container image for remote Streamable HTTP analysis hosts, Kubernetes or automated pipelines, or isolating untrusted PCAP analysis.
+
 Pull the official multi-platform image from GitHub Container Registry:
 
 ```sh
 docker pull ghcr.io/bx33661/wireshark-mcp:4.1.0
 ```
 
-Mount captures read-only and limit the server's allowed directories:
+Mount captures read-only (`WIRESHARK_MCP_ALLOWED_DIRS=/captures,/results` is enabled by default in the image):
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:8080 \
   -v "$PWD/captures:/captures:ro" \
   -v "$PWD/results:/results" \
-  -e WIRESHARK_MCP_ALLOWED_DIRS=/captures,/results \
   ghcr.io/bx33661/wireshark-mcp:4.1.0
 ```
 
 The image defaults to Streamable HTTP on port 8080 with the `analysis` profile
-and runs as a non-root user. Append `serve` arguments to override that command.
+and runs as a non-root user (`uid=10001`). Both read and write paths are confined
+to `/captures,/results` out of the box; pass `-e WIRESHARK_MCP_ALLOWED_DIRS=...`
+only when you want to override that scope (for example, `/captures` only in strict
+read-only mode). Append `serve` arguments to override the server flags.
 
 Prefer offline PCAP analysis. Live capture needs an explicit interface and
-container-capability policy. Omit the writable results mount and use the `core`
-profile if no file-creating tool is needed.
+container-capability policy. Omit the writable results mount, set
+`-e WIRESHARK_MCP_ALLOWED_DIRS=/captures`, and use the `core` profile if no
+file-creating tool is needed.
 
 `wireshark_case` stores cases under the first writable allowed root, so here
 they land in `/results/.wireshark-mcp-cases` rather than the read-only
@@ -76,12 +81,12 @@ docker run --rm -p 127.0.0.1:8080:8080 \
   -v "$PWD/captures:/captures:ro" \
   -v "$PWD/results:/results" \
   -v wireshark-index:/index \
-  -e WIRESHARK_MCP_ALLOWED_DIRS=/captures,/results \
   ghcr.io/bx33661/wireshark-mcp:4.1.0
 ```
 
-File-creating tools are disabled until `WIRESHARK_MCP_ALLOWED_DIRS` names existing
-directories. The same roots constrain reads once configured. See the
+When overriding `WIRESHARK_MCP_ALLOWED_DIRS`, ensure it names existing
+directories if file-creating tools are enabled, because the same roots constrain
+both reads and writes. See the
 [3.0 security migration guide](security-hardening-v3.md) before upgrading an
 automation that exports, captures, merges, or edits files.
 
