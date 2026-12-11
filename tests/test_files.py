@@ -1,7 +1,13 @@
 """Tests for file operation tools."""
 
+import json
+from pathlib import Path
+
 import pytest
-from conftest import MockTSharkClient
+from conftest import MockTSharkClient, call_tool_text
+from mcp.server import MCPServer
+
+from wireshark_mcp.tools.utility import register_utility_tools
 
 
 class TestGetFileInfo:
@@ -24,6 +30,45 @@ class TestMergePcapFiles:
         assert "-w merged.pcap" in result
         assert "a.pcap" in result
         assert "b.pcap" in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("input_index", [0, 1, 2])
+    async def test_merge_rejects_output_matching_any_input(self, tmp_path: Path, input_index: int) -> None:
+        client = MockTSharkClient(allowed_dirs=[str(tmp_path)])
+        mcp = MCPServer("test")
+        register_utility_tools(mcp, client)
+        captures = {tmp_path / f"input-{n}.pcap": f"capture {n}".encode() for n in range(3)}
+        for path, content in captures.items():
+            path.write_bytes(content)
+
+        answer = await call_tool_text(
+            mcp,
+            "wireshark_merge_pcaps",
+            {"input_files": ",".join(map(str, captures)), "output_file": str(list(captures)[input_index])},
+        )
+
+        result = json.loads(answer)
+        assert result["success"] is False
+        assert result["error"]["type"] == "InvalidParameter"
+        assert "Output path refers to an input file" in result["error"]["message"]
+        assert client._commands == []
+        assert {path: path.read_bytes() for path in captures} == captures
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("existing_output", [False, True], ids=["new-output", "existing-output"])
+    async def test_merge_accepts_a_separate_output(self, tmp_path: Path, existing_output: bool) -> None:
+        client = MockTSharkClient(allowed_dirs=[str(tmp_path)])
+        capture = tmp_path / "source.pcap"
+        capture.write_bytes(b"capture")
+        output = tmp_path / "merged.pcap"
+        if existing_output:
+            output.write_bytes(capture.read_bytes())
+
+        result = json.loads(await client.merge_pcap_files(str(output), [str(capture)]))
+
+        assert result["success"] is True
+        assert client._commands == [["mergecap", "-w", str(output), str(capture)]]
+        assert capture.read_bytes() == b"capture"
 
 
 class TestEditcapTools:
@@ -59,6 +104,49 @@ class TestEditcapTools:
         result = await mock_client.editcap_deduplicate("input.pcap", "deduped.pcap", duplicate_window=8)
         assert "editcap" in result
         assert "-D 8" in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "options"),
+    [
+        ("filter_and_save", {"display_filter": "tcp"}),
+        ("editcap_extract_frames", {"frame_ranges": "1"}),
+        ("editcap_trim", {}),
+        ("editcap_time_shift", {"seconds": 1.0}),
+        ("editcap_deduplicate", {}),
+    ],
+)
+async def test_capture_writer_rejects_its_input_file(
+    tmp_path: Path, method: str, options: dict[str, str | float]
+) -> None:
+    client = MockTSharkClient(allowed_dirs=[str(tmp_path)])
+    capture = tmp_path / "source.pcap"
+    capture.write_bytes(b"original capture")
+
+    result = json.loads(await getattr(client, method)(str(capture), str(capture), **options))
+
+    assert result["success"] is False
+    assert result["error"]["type"] == "InvalidParameter"
+    assert "Output path refers to an input file" in result["error"]["message"]
+    assert client._commands == []
+    assert capture.read_bytes() == b"original capture"
+
+
+@pytest.mark.asyncio
+async def test_capture_writer_rejects_hard_link_to_input(tmp_path: Path) -> None:
+    client = MockTSharkClient(allowed_dirs=[str(tmp_path)])
+    capture = tmp_path / "source.pcap"
+    capture.write_bytes(b"original capture")
+    output = tmp_path / "alias.pcap"
+    output.hardlink_to(capture)
+
+    result = json.loads(await client.filter_and_save(str(capture), str(output), "tcp"))
+
+    assert result["success"] is False
+    assert result["error"]["type"] == "InvalidParameter"
+    assert client._commands == []
+    assert capture.read_bytes() == output.read_bytes() == b"original capture"
 
 
 class TestText2PcapTools:
