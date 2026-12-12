@@ -5,8 +5,13 @@ from __future__ import annotations
 import json
 import os
 import re
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from ._typing import _ClientProtocol
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 class SuiteOpsMixin(_ClientProtocol):
@@ -15,6 +20,30 @@ class SuiteOpsMixin(_ClientProtocol):
     _FRAME_RANGE = re.compile(r"^([1-9]\d{0,9})(?:-([1-9]\d{0,9}))?$")
     MAX_FRAME_RANGE_TOKENS = 1000
     MAX_FRAME_NUMBER = 1_000_000_000
+
+    def _validate_capture_output(self, output_file: str, input_files: Sequence[str]) -> dict[str, Any]:
+        validation = self._validate_output_path(output_file)
+        if not validation["success"]:
+            return validation
+
+        output_path = Path(self._safe_cli_path(output_file))
+        try:
+            if output_path.exists() and any(
+                output_path.samefile(self._safe_cli_path(input_file)) for input_file in input_files
+            ):
+                return {
+                    "success": False,
+                    "error": {
+                        "type": "InvalidParameter",
+                        "message": "Output path refers to an input file. Choose a different output file.",
+                    },
+                }
+        except OSError:
+            return {
+                "success": False,
+                "error": {"type": "InvalidParameter", "message": "Could not compare output and input files"},
+            }
+        return validation
 
     async def get_file_info(self, pcap_file: str) -> str:
         """Capinfos: Get file metadata."""
@@ -40,7 +69,7 @@ class SuiteOpsMixin(_ClientProtocol):
             if not validation["success"]:
                 return json.dumps(validation)
 
-        output_validation = self._validate_output_path(output_file)
+        output_validation = self._validate_capture_output(output_file, input_files)
         if not output_validation["success"]:
             return json.dumps(output_validation)
 
@@ -64,7 +93,7 @@ class SuiteOpsMixin(_ClientProtocol):
         if not validation["success"]:
             return json.dumps(validation)
 
-        output_validation = self._validate_output_path(output_file)
+        output_validation = self._validate_capture_output(output_file, (input_file,))
         if not output_validation["success"]:
             return json.dumps(output_validation)
 
@@ -127,7 +156,7 @@ class SuiteOpsMixin(_ClientProtocol):
         if not validation["success"]:
             return json.dumps(validation)
 
-        output_validation = self._validate_output_path(output_file)
+        output_validation = self._validate_capture_output(output_file, (input_file,))
         if not output_validation["success"]:
             return json.dumps(output_validation)
 
@@ -145,7 +174,7 @@ class SuiteOpsMixin(_ClientProtocol):
         if not validation["success"]:
             return json.dumps(validation)
 
-        output_validation = self._validate_output_path(output_file)
+        output_validation = self._validate_capture_output(output_file, (input_file,))
         if not output_validation["success"]:
             return json.dumps(output_validation)
 
@@ -169,7 +198,7 @@ class SuiteOpsMixin(_ClientProtocol):
         if not validation["success"]:
             return json.dumps(validation)
 
-        output_validation = self._validate_output_path(output_file)
+        output_validation = self._validate_capture_output(output_file, (input_file,))
         if not output_validation["success"]:
             return json.dumps(output_validation)
 
@@ -244,7 +273,7 @@ class SuiteOpsMixin(_ClientProtocol):
         if not validation["success"]:
             return json.dumps(validation)
 
-        output_validation = self._validate_output_path(output_file)
+        output_validation = self._validate_capture_output(output_file, (input_file,))
         if not output_validation["success"]:
             return json.dumps(output_validation)
 
