@@ -178,9 +178,11 @@ _WRITERS = [
 )
 @pytest.mark.parametrize("call", [call for _, call in _WRITERS], ids=[name for name, _ in _WRITERS])
 async def test_capture_writer_saves_output_only_when_the_command_succeeds(
-    tmp_path: Path, call, succeeds: bool, writes: bool, message: str | None
+    tmp_path: Path, monkeypatch, call, succeeds: bool, writes: bool, message: str | None
 ) -> None:
     client = TSharkClient(allowed_dirs=[str(tmp_path)])
+    client._tool_paths = {name: name for name in client._tool_paths}
+    monkeypatch.setattr(client, "_tool_is_available", lambda _path: True)
     capture = tmp_path / "source.pcap"
     capture.write_bytes(b"capture")
     output = tmp_path / "out.pcap"
