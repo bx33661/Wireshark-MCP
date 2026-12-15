@@ -1,6 +1,8 @@
 """Tests for file operation tools."""
 
 import json
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -200,6 +202,112 @@ async def test_capture_writer_saves_output_only_when_the_command_succeeds(
     assert sorted(path.name for path in tmp_path.iterdir()) == ["out.pcap", "source.pcap"]
     if message:
         assert result["error"]["message"] == message.format(output=output)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dangling", [False, True], ids=["link-to-file", "dangling-link"])
+@pytest.mark.parametrize("call", [call for _, call in _WRITERS], ids=[name for name, _ in _WRITERS])
+async def test_capture_writer_rejects_a_symlinked_output(tmp_path: Path, call, dangling: bool) -> None:
+    client = MockTSharkClient(allowed_dirs=[str(tmp_path)])
+    capture = tmp_path / "source.pcap"
+    capture.write_bytes(b"capture")
+    target = tmp_path / "target.pcap"
+    if not dangling:
+        target.write_bytes(b"earlier output")
+    output = tmp_path / "out.pcap"
+    try:
+        output.symlink_to(target)
+    except OSError:
+        pytest.skip("symlinks not supported on this host")
+
+    result = json.loads(await call(client, str(capture), str(output)))
+
+    assert result["success"] is False
+    assert result["error"]["type"] == "InvalidParameter"
+    assert "symbolic link" in result["error"]["message"]
+    assert client._commands == []
+    assert output.is_symlink()
+    assert target.exists() is not dangling
+    if not dangling:
+        assert target.read_bytes() == b"earlier output"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root can write read-only files")
+@pytest.mark.parametrize("call", [call for _, call in _WRITERS], ids=[name for name, _ in _WRITERS])
+async def test_capture_writer_keeps_a_read_only_output(tmp_path: Path, call) -> None:
+    client = MockTSharkClient(allowed_dirs=[str(tmp_path)])
+    capture = tmp_path / "source.pcap"
+    capture.write_bytes(b"capture")
+    output = tmp_path / "out.pcap"
+    output.write_bytes(b"earlier output")
+    output.chmod(0o444)
+
+    result = json.loads(await call(client, str(capture), str(output)))
+
+    assert result["success"] is False
+    assert result["error"]["type"] == "InvalidParameter"
+    assert "not writable" in result["error"]["message"]
+    assert client._commands == []
+    assert output.read_bytes() == b"earlier output"
+
+
+def _client_whose_command_writes(tmp_path: Path) -> TSharkClient:
+    client = TSharkClient(allowed_dirs=[str(tmp_path)])
+
+    async def run_command(cmd: list[str], *args, **kwargs) -> str:
+        [partial] = [arg for arg in cmd if ".partial-" in arg]
+        Path(partial).write_bytes(b"written by the command")
+        return client._ok("")
+
+    client._run_command = run_command  # type: ignore[method-assign]
+    return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+async def test_capture_writer_keeps_the_mode_of_an_existing_output(tmp_path: Path) -> None:
+    client = _client_whose_command_writes(tmp_path)
+    capture = tmp_path / "source.pcap"
+    capture.write_bytes(b"capture")
+    output = tmp_path / "out.pcap"
+    output.write_bytes(b"earlier output")
+    output.chmod(0o600)
+
+    result = json.loads(await client.filter_and_save(str(capture), str(output), "tcp"))
+
+    assert result["success"] is True
+    assert output.read_bytes() == b"written by the command"
+    assert stat.S_IMODE(output.stat().st_mode) == 0o600
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("released", [True, False], ids=["lock-released", "lock-held"])
+async def test_capture_writer_waits_for_a_locked_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, released: bool
+) -> None:
+    client = _client_whose_command_writes(tmp_path)
+    capture = tmp_path / "source.pcap"
+    capture.write_bytes(b"capture")
+    output = tmp_path / "out.pcap"
+    output.write_bytes(b"earlier output")
+    real_replace, attempts = os.replace, []
+
+    def locked_replace(src: str, dst: str) -> None:
+        attempts.append(dst)
+        if not released or len(attempts) < 3:
+            raise PermissionError(13, "The process cannot access the file")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", locked_replace)
+    result = json.loads(await client.filter_and_save(str(capture), str(output), "tcp"))
+
+    assert result["success"] is released
+    assert len(attempts) == (3 if released else 5)
+    assert output.read_bytes() == (b"written by the command" if released else b"earlier output")
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["out.pcap", "source.pcap"]
+    if not released:
+        assert result["error"]["message"].startswith(f"Could not save {output}")
 
 
 @pytest.mark.parametrize(("name", "suffix"), [("a" * 240 + ".pcapng.gz", ".pcapng.gz"), ("case 1.2.pcap", ".2.pcap")])

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import os
 import re
+import shutil
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -29,6 +31,22 @@ class SuiteOpsMixin(_ClientProtocol):
             return validation
 
         output_path = Path(self._safe_cli_path(output_file))
+        if output_path.is_symlink():
+            return {
+                "success": False,
+                "error": {
+                    "type": "InvalidParameter",
+                    "message": "Output path is a symbolic link. Choose a regular file path.",
+                },
+            }
+        if output_path.exists() and not os.access(output_path, os.W_OK):
+            return {
+                "success": False,
+                "error": {
+                    "type": "InvalidParameter",
+                    "message": "Output file exists and is not writable. Choose a different output file.",
+                },
+            }
         try:
             if output_path.exists() and any(
                 output_path.samefile(self._safe_cli_path(input_file)) for input_file in input_files
@@ -69,7 +87,7 @@ class SuiteOpsMixin(_ClientProtocol):
                     }
                 )
             safe_out = self._safe_cli_path(output_file)
-            os.replace(partial, safe_out)
+            await self._replace_output(partial, safe_out)
             self._cache.invalidate_file(safe_out)
             return result
         except OSError as exc:
@@ -82,6 +100,20 @@ class SuiteOpsMixin(_ClientProtocol):
         finally:
             with contextlib.suppress(OSError):
                 os.unlink(partial)
+
+    @staticmethod
+    async def _replace_output(partial: str, safe_out: str, attempts: int = 5) -> None:
+        """Move partial onto safe_out, keeping an existing output's mode and waiting out brief Windows locks."""
+        if os.name != "nt" and os.path.exists(safe_out):
+            shutil.copymode(safe_out, partial)
+        for attempt in range(attempts):
+            try:
+                os.replace(partial, safe_out)
+                return
+            except PermissionError:
+                if attempt + 1 >= attempts:
+                    raise
+                await asyncio.sleep(0.05 * (attempt + 1))
 
     async def get_file_info(self, pcap_file: str) -> str:
         """Capinfos: Get file metadata."""
