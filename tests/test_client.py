@@ -960,8 +960,11 @@ class TestWave1SandboxCacheStreamingAndNative:
             async def communicate(self) -> tuple[bytes, bytes]:
                 return b"ok", b""
 
-        async def fake_exec(*_args, **_kwargs):
+        async def fake_exec(*args, **_kwargs):
             calls["n"] += 1
+            for arg in args:
+                if ".partial-" in str(arg):
+                    Path(arg).write_bytes(b"\x00" * 64)
             return OkProc()
 
         monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
