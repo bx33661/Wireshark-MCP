@@ -95,6 +95,20 @@ def _finding_severity(value: str) -> Severity:
     return "medium"
 
 
+def _unused_path(directory: Path, name: str) -> Path:
+    """Return a free path in directory, adding ``(N)`` to name if taken and keeping it within 255 bytes."""
+    target = directory / name
+    stem, extension = os.path.splitext(name)
+    number = 1
+    while os.path.lexists(target):
+        ending = f"({number}){extension[:16]}"
+        while len(os.fsencode(stem + ending)) > 255:
+            stem = stem[:-1]
+        target = directory / f"{stem}{ending}"
+        number += 1
+    return target
+
+
 def make_yara_tools(client: TSharkClient) -> list[tuple[str, Any]]:
     """Build YARA scanning tools."""
 
@@ -158,6 +172,15 @@ def make_yara_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                     coverage={"status": "complete", "files": 0, "scan_errors": 0},
                 )
 
+            saved_names: dict[str, str] = {}
+            if dest_dir:
+                dest_path = Path(client._safe_cli_path(dest_dir))
+                dest_path.mkdir(parents=True, exist_ok=True)
+                for fpath in files:
+                    target = _unused_path(dest_path, fpath.name)
+                    shutil.copy2(fpath, target)
+                    saved_names[fpath.name] = target.name
+
             results: list[str] = []
             findings: list[Finding] = []
             total_matches = 0
@@ -202,19 +225,18 @@ def make_yara_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                                 next_steps=[
                                     f"Locate the {protocol} transfer that carried {fpath.name} and follow its stream.",
                                 ],
-                                details={"file": fpath.name, "rule": match.rule, "category": category},
+                                details={
+                                    "file": fpath.name,
+                                    "saved_as": saved_names.get(fpath.name),
+                                    "rule": match.rule,
+                                    "category": category,
+                                },
                             )
                         )
                         icon = _severity_icon(sev_norm)
                         results.append(f"{icon} {fpath.name} | {match.rule} | {description} | {sev_norm} | {category}")
                         total_matches += 1
                         severity_counts[sev_norm] = severity_counts.get(sev_norm, 0) + 1
-
-            if dest_dir:
-                dest_path = Path(client._safe_cli_path(dest_dir))
-                dest_path.mkdir(parents=True, exist_ok=True)
-                for fpath in files:
-                    shutil.copy2(fpath, dest_path / fpath.name)
 
             output: list[str] = []
             if total_matches > 0:
@@ -238,6 +260,9 @@ def make_yara_tools(client: TSharkClient) -> list[tuple[str, Any]]:
 
             if dest_dir:
                 output.append(f"\nExported files saved to: {dest_dir}")
+                renamed = sum(name != saved_as for name, saved_as in saved_names.items())
+                if renamed:
+                    output.append(f"{renamed} file(s) renamed to keep existing files; see saved_as in findings")
 
             finalize_findings("wireshark_yara_scan", pcap_file, findings, "yara_match")
             return envelope_response(

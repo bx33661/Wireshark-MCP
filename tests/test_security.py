@@ -1,6 +1,8 @@
 """Tests for security tools and credential extraction."""
 
+import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -9,6 +11,8 @@ import pytest
 from wireshark_mcp.tools.envelope import parse_tool_result, success_response
 from wireshark_mcp.tools.findings import mask_secret
 from wireshark_mcp.tools.security import make_security_tools
+from wireshark_mcp.tools.yara_scan import _unused_path
+from wireshark_mcp.tshark.client import TSharkClient
 
 
 class TestSecretMasking:
@@ -208,3 +212,71 @@ class TestExtractCredentials:
         empty_parsed = parse_tool_result(await tools["wireshark_yara_scan"]("cap.pcap"))
         assert empty_parsed["data"]["findings"] == []
         assert "nothing to scan" in empty_parsed["data"]["summary"]
+
+    @pytest.mark.asyncio
+    async def test_yara_scan_keeps_same_named_files_from_other_captures(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from wireshark_mcp.tools import yara_scan
+
+        class _FakeRules:
+            def match(self, path: str) -> list[Any]:
+                return [SimpleNamespace(rule="Evil", meta={})] if b"evil" in Path(path).read_bytes() else []
+
+        monkeypatch.setattr(yara_scan, "_YARA_AVAILABLE", True)
+        monkeypatch.setattr(yara_scan, "_compiled_rules", _FakeRules())
+
+        exported = {
+            "monday.pcap": {"setup.exe": b"clean monday"},
+            "tuesday.pcap": {"setup.exe": b"evil tuesday", "setup(1).exe": b"evil tuesday, second"},
+        }
+
+        async def fake_export(pcap: str, _proto: str, export_dir: str) -> str:
+            for name, content in exported[pcap].items():
+                (Path(export_dir) / name).write_bytes(content)
+            return success_response("")
+
+        client = TSharkClient(allowed_dirs=[str(tmp_path)])
+        monkeypatch.setattr(client, "export_objects", fake_export)
+        scan = dict(yara_scan.make_yara_tools(client))["wireshark_yara_scan"]
+        dest = tmp_path / "exports"
+
+        first = parse_tool_result(await scan("monday.pcap", dest_dir=str(dest)))
+        second = parse_tool_result(await scan("tuesday.pcap", dest_dir=str(dest)))
+        unsaved = parse_tool_result(await scan("tuesday.pcap"))
+
+        assert {path.name: path.read_bytes() for path in dest.iterdir()} == {
+            "setup.exe": b"clean monday",
+            "setup(1).exe": b"evil tuesday, second",
+            "setup(2).exe": b"evil tuesday",
+        }
+        assert {f["details"]["file"]: f["details"]["saved_as"] for f in second["data"]["findings"]} == {
+            "setup.exe": "setup(2).exe",
+            "setup(1).exe": "setup(1).exe",
+        }
+        assert "renamed" not in first["data"]["summary"]
+        assert "1 file(s) renamed to keep existing files" in second["data"]["summary"]
+        assert [f["id"] for f in unsaved["data"]["findings"]] == [f["id"] for f in second["data"]["findings"]]
+        assert all(f["details"]["saved_as"] is None for f in unsaved["data"]["findings"])
+        assert [path.name for path in tmp_path.iterdir()] == ["exports"]
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("setup.exe", "setup(2).exe"),
+        (".htaccess", ".htaccess(2)"),
+        ("n" * 251 + ".exe", "n" * 248 + "(2).exe"),
+        ("\uac00" * 85, "\uac00" * 84 + "(2)"),
+        ("track.php%3fid=" + "q" * 240, "track(2).php%3fid=qqqqqq"),
+    ],
+    ids=["extension", "dotfile", "long-name", "long-multibyte-name", "long-url-query"],
+)
+def test_unused_path_numbers_taken_names(monkeypatch: pytest.MonkeyPatch, name: str, expected: str) -> None:
+    attempts = iter([True, True, False])
+    monkeypatch.setattr(os.path, "lexists", lambda _path: next(attempts))
+
+    target = _unused_path(Path("exports"), name)
+
+    assert target == Path("exports") / expected
+    assert len(os.fsencode(target.name)) <= 255
