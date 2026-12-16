@@ -28,6 +28,8 @@ jobs:
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.12"
+        cache: pip
+        cache-dependency-path: pyproject.toml
 
     - name: Install dev dependencies
       run: |
@@ -40,10 +42,10 @@ jobs:
       run: python scripts/check_plugin_package.py
 
     - name: Ruff lint
-      run: ruff check src/ tests/ scripts/sync_skills.py scripts/agent_eval_harness.py scripts/evaluate_agent_traffic.py scripts/compare_agent_traffic.py scripts/check_skill_package.py scripts/check_skill_installation.py scripts/check_agent_matrix.py scripts/check_plugin_package.py scripts/smoke_container.py scripts/smoke_package.py scripts/smoke_plugin_runtime.py scripts/benchmark_capture_index.py skills/tshark-cli-analysis/scripts/
+      run: ruff check src/ tests/ scripts/ skills/tshark-cli-analysis/scripts/
 
     - name: Ruff format check
-      run: ruff format --check src/ tests/ scripts/sync_skills.py scripts/agent_eval_harness.py scripts/evaluate_agent_traffic.py scripts/compare_agent_traffic.py scripts/check_skill_package.py scripts/check_skill_installation.py scripts/check_agent_matrix.py scripts/check_plugin_package.py scripts/smoke_container.py scripts/smoke_package.py scripts/smoke_plugin_runtime.py scripts/benchmark_capture_index.py skills/tshark-cli-analysis/scripts/
+      run: ruff format --check src/ tests/ scripts/ skills/tshark-cli-analysis/scripts/
 
     - name: Type check
       run: mypy --package wireshark_mcp --ignore-missing-imports --no-namespace-packages
@@ -77,6 +79,8 @@ jobs:
             python-version: "3.12"
           - os: ubuntu-latest
             python-version: "3.13"
+          - os: ubuntu-latest
+            python-version: "3.14"
           - os: windows-latest
             python-version: "3.10"
           - os: windows-latest
@@ -93,6 +97,8 @@ jobs:
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: ${{ matrix.python-version }}
+        cache: pip
+        cache-dependency-path: pyproject.toml
 
     - name: Install dependencies
       run: |
@@ -103,7 +109,7 @@ jobs:
 
     - name: Run minimal-install tests with coverage
       run: |
-        pytest tests/ -m "not real_wireshark and not optional_extras" --cov=wireshark_mcp --cov-report=term-missing --cov-fail-under=50 -v
+        pytest tests/ -m "not real_wireshark and not optional_extras" --cov=wireshark_mcp --cov-report=term-missing --cov-fail-under=50 -v -rs
 
     - name: Compile check
       run: python -m compileall src/
@@ -121,6 +127,8 @@ jobs:
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.12"
+        cache: pip
+        cache-dependency-path: pyproject.toml
 
     - name: Install dependencies (full extras)
       run: |
@@ -155,7 +163,7 @@ jobs:
         WIRESHARK_MCP_REQUIRE_REAL_TOOLS: "1"
       run: |
         python tests/fixtures/generate_pcaps.py
-        pytest tests/ -v
+        pytest tests/ --cov=wireshark_mcp --cov-report=term-missing --cov-fail-under=75 -v -rs
         python scripts/check_skill_installation.py --require-engine --output installed-skill-smoke.json
         python -m pip install uv
         python scripts/check_plugin_package.py --build plugin-smoke.zip
@@ -174,6 +182,8 @@ jobs:
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.12"
+        cache: pip
+        cache-dependency-path: pyproject.toml
 
     - name: Install dependencies (full extras)
       run: |
@@ -199,7 +209,7 @@ jobs:
         WIRESHARK_MCP_REQUIRE_REAL_TOOLS: "1"
       run: |
         python tests/fixtures/generate_pcaps.py
-        pytest tests/ -v
+        pytest tests/ -v -rs
         python scripts/check_skill_installation.py --require-engine --output installed-skill-smoke.json
         wireshark-mcp doctor --format json
 
@@ -221,6 +231,8 @@ jobs:
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.12"
+        cache: pip
+        cache-dependency-path: pyproject.toml
 
     - name: Install build tools
       run: |
