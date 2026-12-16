@@ -7,6 +7,7 @@ from importlib import resources as importlib_resources
 from pathlib import Path
 from typing import Any
 
+from ..tshark._validation import unused_path as _unused_path
 from ..tshark.client import TSharkClient
 from .envelope import envelope_response, error_response, parse_tool_result
 from .findings import Finding, FindingEvidence, Severity, finalize_findings
@@ -93,20 +94,6 @@ def _finding_severity(value: str) -> Severity:
     if lowered in ("info", "low", "medium", "high", "critical"):
         return lowered  # type: ignore[return-value]
     return "medium"
-
-
-def _unused_path(directory: Path, name: str) -> Path:
-    """Return a free path in directory, adding ``(N)`` to name if taken and keeping it within 255 bytes."""
-    target = directory / name
-    stem, extension = os.path.splitext(name)
-    number = 1
-    while os.path.lexists(target):
-        ending = f"({number}){extension[:16]}"
-        while len(os.fsencode(stem + ending)) > 255:
-            stem = stem[:-1]
-        target = directory / f"{stem}{ending}"
-        number += 1
-    return target
 
 
 def make_yara_tools(client: TSharkClient) -> list[tuple[str, Any]]:

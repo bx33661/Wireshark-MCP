@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
-from typing import TYPE_CHECKING, Any
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any
 
 from ._typing import FieldRowConsumer, FieldStreamResult, _ClientProtocol
-
-if TYPE_CHECKING:
-    from pathlib import Path
-
+from ._validation import claim_unused_path
 
 _PREF_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$")
 _BLOCKED_PREF_MODULES = frozenset({"uat", "gui", "capture", "console", "extcap", "nameres", "statistics"})
@@ -212,15 +213,52 @@ class ExtractionMixin(_ClientProtocol):
             return json.dumps(output_validation)
 
         safe_dest = self._safe_cli_path(dest_dir)
-        os.makedirs(safe_dest, exist_ok=True)
-        cmd = [
-            self.tshark_path,
-            "-r",
-            self._safe_cli_path(pcap_file),
-            "--export-objects",
-            f"{protocol},{safe_dest}",
-        ]
-        return await self._run_command(cmd)
+        try:
+            os.makedirs(safe_dest, exist_ok=True)
+            staging = tempfile.mkdtemp(prefix=".export-", dir=safe_dest)
+        except OSError as exc:
+            error = {
+                "type": "ExecutionError",
+                "message": f"Could not create {dest_dir} or a temporary folder in it: {exc}",
+            }
+            return json.dumps({"success": False, "error": error})
+        try:
+            cmd = [
+                self.tshark_path,
+                "-r",
+                self._safe_cli_path(pcap_file),
+                "-q",
+                "--export-objects",
+                f"{protocol},{staging}",
+            ]
+            result = json.loads(await self._run_command(cmd))
+            if not result["success"]:
+                return json.dumps(result)
+            saved: list[str] = []
+            try:
+                for name in sorted(os.listdir(staging)):
+                    source = os.path.join(staging, name)
+                    size = os.path.getsize(source)
+                    target = claim_unused_path(Path(safe_dest), name)
+                    try:
+                        os.replace(source, target)
+                    except OSError:
+                        with contextlib.suppress(OSError):
+                            os.unlink(target)
+                        raise
+                    saved.append(f"{target.name} ({size} bytes)")
+            except OSError as exc:
+                error = {"type": "ExecutionError", "message": f"Could not save exported objects to {dest_dir}: {exc}"}
+                error["details"] = "Saved before the failure: " + (", ".join(saved) or "none")
+                return json.dumps({"success": False, "error": error})
+            if result.get("truncated") and not saved:
+                message = f"The capture is cut short and no {protocol} objects were exported"
+                error = {"type": "ExecutionError", "message": message, "details": result.get("stderr", "")}
+                return json.dumps({"success": False, "error": error})
+            result["data"] = "\n".join([f"Exported {len(saved)} {protocol} object(s) to {dest_dir}", *saved])
+            return json.dumps(result)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
 
     async def search_packet_contents(
         self,
