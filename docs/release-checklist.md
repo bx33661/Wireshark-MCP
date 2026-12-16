@@ -100,7 +100,7 @@ Use [platform-validation.md](platform-validation.md) to confirm at least one man
 4. The container build installs the version from PyPI. If it ran before the package appeared there, re-run it: `gh workflow run publish-container.yml -f version=<version>`. `publish.yml` can be re-run the same way with `-f tag=v<version>`.
 5. Confirm the published package version matches both registry metadata files.
 
-The `Container smoke` check on a release PR installs the new version from PyPI, so it fails until that version is published. That failure is expected on the release PR only.
+The `Container smoke` check builds the image directly from the PR source tree (`INSTALL_LOCAL=1`), so it validates the PR's actual code even before the release version is published on PyPI.
 
 ## Post-Publish Checks
 

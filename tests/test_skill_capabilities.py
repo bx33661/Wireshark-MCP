@@ -117,6 +117,7 @@ def test_runner_separates_unbudgeted_side_effects(args: list[str]) -> None:
         RUNNER.validate_args(args)
 
 
+@pytest.mark.real_wireshark
 @pytest.mark.skipif(shutil.which("tshark") is None, reason="requires installed tshark")
 def test_installed_tshark_capabilities_have_documented_routes() -> None:
     inventory = INVENTORY.collect(shutil.which("tshark"))
@@ -126,6 +127,7 @@ def test_installed_tshark_capabilities_have_documented_routes() -> None:
     assert not any(gaps.values()), gaps
 
 
+@pytest.mark.real_wireshark
 @pytest.mark.skipif(shutil.which("tshark") is None, reason="requires installed tshark")
 def test_real_cli_count_json_and_bounded_record(tmp_path: Path) -> None:
     spec = _module("fixtures", ROOT / "tests/fixtures/generate_pcaps.py")
@@ -199,6 +201,7 @@ def test_every_catalog_option_has_execution_guidance() -> None:
         assert option in (CLI / "references" / guide).read_text(encoding="utf-8"), (option, guide)
 
 
+@pytest.mark.real_wireshark
 @pytest.mark.skipif(shutil.which("tshark") is None, reason="requires installed tshark")
 def test_real_documented_statistics_filters_formats_and_derived_file(tmp_path: Path) -> None:
     fixture = _module("fixtures_more", ROOT / "tests/fixtures/generate_pcaps.py").build_all_fixtures(tmp_path)
@@ -339,6 +342,7 @@ def test_batch_helper_rejects_side_effects_before_creating_output(tmp_path: Path
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.real_wireshark
 @pytest.mark.skipif(shutil.which("tshark") is None, reason="requires installed tshark")
 def test_real_batch_and_pipefail_pipeline(tmp_path: Path) -> None:
     fixtures = _module("fixtures_batch", ROOT / "tests/fixtures/generate_pcaps.py").build_all_fixtures(tmp_path / "in")

@@ -157,6 +157,7 @@ async def test_arp_spoofing_ignores_rfc5227_zero_source_probes() -> None:
     assert "Gratuitous ARP: 0" in parsed["data"]["summary"]
 
 
+@pytest.mark.real_wireshark
 @pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not installed")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

@@ -225,7 +225,14 @@ def _source_revision() -> str:
 
 
 def _engine_version() -> str:
-    completed = subprocess.run(["tshark", "--version"], capture_output=True, text=True, check=False)
+    completed = subprocess.run(
+        ["tshark", "--version"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     return next((line for line in completed.stdout.splitlines() if line.strip()), "unavailable")
 
 
@@ -845,7 +852,15 @@ def call(cell: Path, kind: str, rest: list[str]) -> int:
         _validate_native_command(meta, rest)
         query = shlex.join(rest)
         try:
-            completed = subprocess.run(rest, capture_output=True, text=True, timeout=DEFAULT_TIMEOUT, check=False)
+            completed = subprocess.run(
+                rest,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=DEFAULT_TIMEOUT,
+                check=False,
+            )
             output = completed.stdout + (f"\n[stderr]\n{completed.stderr}" if completed.stderr.strip() else "")
             filters = [rest[i + 1] for i, arg in enumerate(rest[:-1]) if arg in ("-Y", "-R")]
             patterns = FAIL_FILTERS.get(meta["input_id"].removeprefix("synthetic://"), [])
@@ -911,7 +926,8 @@ def call(cell: Path, kind: str, rest: list[str]) -> int:
         status = "output_limit"
     call_id = f"c{len(trace['calls']) + 1}"
     result_name = f"results/{meta['trace_id']}.{call_id}.txt"
-    (root / ".collector/traces" / meta["variant"] / result_name).write_text(output, encoding="utf-8")
+    output_bytes = output.encode("utf-8")
+    (root / ".collector/traces" / meta["variant"] / result_name).write_bytes(output_bytes)
     coverage = _mcp_coverage(output, status) if kind == "mcp" else ("complete" if status == "completed" else "unknown")
     record: dict[str, Any] = {
         "id": call_id,
@@ -921,7 +937,7 @@ def call(cell: Path, kind: str, rest: list[str]) -> int:
         "coverage": coverage,
         "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
         "result_file": result_name,
-        "result_sha256": hashlib.sha256(output.encode("utf-8")).hexdigest(),
+        "result_sha256": hashlib.sha256(output_bytes).hexdigest(),
         "observations": {},
     }
     _observe(scenario, meta, trace, record, output, arguments)
@@ -947,9 +963,10 @@ def reobserve(root: Path) -> int:
         trace = json.loads(path.read_text(encoding="utf-8"))
         calls, trace["calls"] = trace["calls"], []
         for record in calls:
-            output = (path.parent / record["result_file"]).read_text(encoding="utf-8")
-            if hashlib.sha256(output.encode("utf-8")).hexdigest() != record["result_sha256"]:
+            raw_bytes = (path.parent / record["result_file"]).read_bytes()
+            if hashlib.sha256(raw_bytes).hexdigest() != record["result_sha256"]:
                 raise SystemExit(f"{record['result_file']} no longer matches its recorded digest")
+            output = raw_bytes.decode("utf-8", errors="replace")
             arguments: dict[str, Any] = {}
             if record["kind"] == "mcp":
                 try:

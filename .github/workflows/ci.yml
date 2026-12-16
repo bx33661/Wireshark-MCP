@@ -18,6 +18,7 @@ jobs:
   lint:
     name: Lint and security
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -31,7 +32,7 @@ jobs:
     - name: Install dev dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install .[dev,index]
+        pip install .[dev,all]
         python scripts/sync_skills.py
         python scripts/sync_skills.py --check --require-installed
 
@@ -39,10 +40,10 @@ jobs:
       run: python scripts/check_plugin_package.py
 
     - name: Ruff lint
-      run: ruff check src/ tests/ scripts/sync_skills.py scripts/evaluate_agent_traffic.py scripts/compare_agent_traffic.py scripts/check_skill_package.py scripts/check_skill_installation.py scripts/check_agent_matrix.py scripts/check_plugin_package.py scripts/smoke_container.py scripts/smoke_plugin_runtime.py scripts/benchmark_capture_index.py skills/tshark-cli-analysis/scripts/
+      run: ruff check src/ tests/ scripts/sync_skills.py scripts/agent_eval_harness.py scripts/evaluate_agent_traffic.py scripts/compare_agent_traffic.py scripts/check_skill_package.py scripts/check_skill_installation.py scripts/check_agent_matrix.py scripts/check_plugin_package.py scripts/smoke_container.py scripts/smoke_package.py scripts/smoke_plugin_runtime.py scripts/benchmark_capture_index.py skills/tshark-cli-analysis/scripts/
 
     - name: Ruff format check
-      run: ruff format --check src/ tests/ scripts/sync_skills.py scripts/evaluate_agent_traffic.py scripts/compare_agent_traffic.py scripts/check_skill_package.py scripts/check_skill_installation.py scripts/check_agent_matrix.py scripts/check_plugin_package.py scripts/smoke_container.py scripts/smoke_plugin_runtime.py scripts/benchmark_capture_index.py skills/tshark-cli-analysis/scripts/
+      run: ruff format --check src/ tests/ scripts/sync_skills.py scripts/agent_eval_harness.py scripts/evaluate_agent_traffic.py scripts/compare_agent_traffic.py scripts/check_skill_package.py scripts/check_skill_installation.py scripts/check_agent_matrix.py scripts/check_plugin_package.py scripts/smoke_container.py scripts/smoke_package.py scripts/smoke_plugin_runtime.py scripts/benchmark_capture_index.py skills/tshark-cli-analysis/scripts/
 
     - name: Type check
       run: mypy --package wireshark_mcp --ignore-missing-imports --no-namespace-packages
@@ -60,11 +61,28 @@ jobs:
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        # Full Python compatibility on Linux plus representative Windows/macOS legs.
+        # Installs minimal .[dev] without optional extras or TShark to verify graceful
+        # degradation when optional dependencies and binaries are absent.
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.10"
+          - os: windows-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -83,9 +101,9 @@ jobs:
         python scripts/sync_skills.py
         python scripts/sync_skills.py --check --require-installed
 
-    - name: Run tests with coverage
+    - name: Run minimal-install tests with coverage
       run: |
-        pytest tests/ --cov=wireshark_mcp --cov-report=term-missing --cov-fail-under=50 -v
+        pytest tests/ -m "not real_wireshark and not optional_extras" --cov=wireshark_mcp --cov-report=term-missing --cov-fail-under=50 -v
 
     - name: Compile check
       run: python -m compileall src/
@@ -93,6 +111,7 @@ jobs:
   integration-linux:
     name: TShark integration (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -103,17 +122,17 @@ jobs:
       with:
         python-version: "3.12"
 
-    - name: Install dependencies
+    - name: Install dependencies (full extras)
       run: |
         python -m pip install --upgrade pip
-        pip install .[dev,index]
+        pip install .[dev,all]
         python scripts/sync_skills.py
         python scripts/sync_skills.py --check --require-installed
 
-    - name: Install TShark
+    - name: Install Wireshark CLI suite
       run: |
         sudo apt-get update
-        sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y tshark
+        sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y tshark wireshark-common
         if PATH="$PATH:/usr/sbin:/sbin" command -v apparmor_parser >/dev/null 2>&1; then
           for profile in /etc/apparmor.d/tshark /etc/apparmor.d/usr.bin.tshark; do
             if [ -f "$profile" ]; then
@@ -126,14 +145,17 @@ jobs:
           done
         fi
         tshark -v
+        capinfos -v
+        editcap -v
+        mergecap -v
+        text2pcap -v
 
-    - name: Run Linux TShark integration smoke tests
+    - name: Run full Linux test and integration suite
+      env:
+        WIRESHARK_MCP_REQUIRE_REAL_TOOLS: "1"
       run: |
         python tests/fixtures/generate_pcaps.py
-        pytest tests/test_client.py -k "real_tshark" -v
-        pytest tests/test_field_names.py -v
-        pytest tests/test_real_pcap.py -v
-        pytest tests/test_capture_index.py -v
+        pytest tests/ -v
         python scripts/check_skill_installation.py --require-engine --output installed-skill-smoke.json
         python -m pip install uv
         python scripts/check_plugin_package.py --build plugin-smoke.zip
@@ -142,6 +164,7 @@ jobs:
   integration-windows:
     name: TShark integration (Windows)
     runs-on: windows-latest
+    timeout-minutes: 25
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -152,10 +175,10 @@ jobs:
       with:
         python-version: "3.12"
 
-    - name: Install dependencies
+    - name: Install dependencies (full extras)
       run: |
         python -m pip install --upgrade pip
-        pip install .[dev,index]
+        pip install .[dev,all]
         python scripts/sync_skills.py
         python scripts/sync_skills.py --check --require-installed
 
@@ -166,20 +189,24 @@ jobs:
         $wiresharkDir = Join-Path ${env:ProgramFiles} "Wireshark"
         $wiresharkDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         & (Join-Path $wiresharkDir "tshark.exe") -v
+        & (Join-Path $wiresharkDir "capinfos.exe") -v
+        & (Join-Path $wiresharkDir "editcap.exe") -v
+        & (Join-Path $wiresharkDir "mergecap.exe") -v
+        & (Join-Path $wiresharkDir "text2pcap.exe") -v
 
-    - name: Run Windows TShark integration tests
+    - name: Run full Windows test and integration suite
+      env:
+        WIRESHARK_MCP_REQUIRE_REAL_TOOLS: "1"
       run: |
         python tests/fixtures/generate_pcaps.py
-        pytest tests/test_client.py -k "real_tshark" -v
-        pytest tests/test_field_names.py -v
-        pytest tests/test_real_pcap.py -v
-        pytest tests/test_capture_index.py -v
+        pytest tests/ -v
         python scripts/check_skill_installation.py --require-engine --output installed-skill-smoke.json
         wireshark-mcp doctor --format json
 
   package-smoke:
     name: Package smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -214,13 +241,5 @@ jobs:
     - name: Validate installed skill discovery and dependencies
       run: python scripts/check_skill_installation.py --output installed-skill-smoke.json
 
-    - name: Run packaged CLI smoke tests
-      run: |
-        wireshark-mcp --version
-        python -m wireshark_mcp.server --version
-        wireshark-mcp config
-        wireshark-mcp doctor
-        wireshark-mcp doctor --format json
-        wireshark-mcp clients
-        wireshark-mcp clients --format json
-        wireshark-mcp --config
+    - name: Run packaged CLI and stdio MCP handshake smoke outside checkout
+      run: python scripts/smoke_package.py

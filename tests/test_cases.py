@@ -188,6 +188,7 @@ async def test_case_store_fails_over_on_write_permission_without_probing_on_read
     assert [item["case_id"] for item in listed_after["data"]["cases"]] == [case_id]
 
 
+@pytest.mark.real_wireshark
 @pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not installed")
 @pytest.mark.asyncio
 async def test_case_tool_records_a_real_detector_result(

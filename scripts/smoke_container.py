@@ -224,6 +224,17 @@ def run_smoke(*, image: str, platform: str | None, fixtures_dir: Path, timeout: 
             missing_tools = expected_tools - tool_names
             if missing_tools:
                 raise AssertionError(f"Missing expected tools in container tools/list: {sorted(missing_tools)}")
+            forbidden_in_analysis = {
+                "wireshark_capture",
+                "wireshark_export_objects",
+                "wireshark_merge_pcaps",
+                "wireshark_filter_save",
+            }
+            leaked_tools = forbidden_in_analysis & tool_names
+            if leaked_tools:
+                raise AssertionError(
+                    f"Default container analysis profile exposed write/capture tools: {sorted(leaked_tools)}"
+                )
 
             _, _, open_body = _post_mcp(
                 mcp_url,
@@ -285,12 +296,41 @@ def run_smoke(*, image: str, platform: str | None, fixtures_dir: Path, timeout: 
                     f"(is_error={is_error}, files={duckdb_files}): {index_text[:500]}"
                 )
 
+            _, _, agg_body = _post_mcp(
+                mcp_url,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "wireshark_aggregate",
+                        "arguments": {
+                            "pcap_file": f"/captures/{TARGET_FIXTURE}",
+                            "group_by": "ip.src",
+                        },
+                    },
+                },
+                session_id=session_id,
+            )
+            agg_is_error, agg_text = _extract_tool_text(agg_body)
+            agg_payload = json.loads(agg_text)
+            if (
+                agg_is_error
+                or not agg_payload.get("success")
+                or agg_payload.get("coverage", {}).get("source") != "index"
+            ):
+                raise AssertionError(
+                    f"Expected wireshark_aggregate to serve from DuckDB index (is_error={agg_is_error}): "
+                    f"{agg_text[:500]}"
+                )
+
             print(
                 f"Container Streamable HTTP smoke passed: "
                 f"tools={len(tool_names)}, "
                 f"open_file=ok, "
                 f"sandbox_deny=ok, "
-                f"duckdb_index={duckdb_files[0].name}"
+                f"duckdb_index={duckdb_files[0].name}, "
+                f"index_query=ok"
             )
             succeeded = True
         finally:

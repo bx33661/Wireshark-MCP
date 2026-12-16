@@ -26,7 +26,12 @@ COLUMNS = set(INDEX_FIELDS)
 PROTOCOLS = {"eth", "ethertype", "ip", "tcp", "udp", "dns", "http"}
 
 duckdb = pytest.importorskip("duckdb")
-needs_tshark = pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not installed")
+
+
+def needs_tshark(fn: Any) -> Any:
+    return pytest.mark.real_wireshark(
+        pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not installed")(fn)
+    )
 
 
 # ── filter translation (no tshark needed) ─────────────────────────────────

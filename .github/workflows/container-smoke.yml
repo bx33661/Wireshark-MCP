@@ -1,12 +1,27 @@
 name: Container smoke
 
 on:
+  push:
+    branches: [main, master]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - pyproject.toml
+      - src/**
+      - skills/**
+      - tests/fixtures/generate_pcaps.py
+      - .github/workflows/container-smoke.yml
+      - .github/workflows/publish-container.yml
+      - scripts/smoke_container.py
   pull_request:
     branches: [main, master]
     paths:
       - Dockerfile
       - .dockerignore
       - pyproject.toml
+      - src/**
+      - skills/**
+      - tests/fixtures/generate_pcaps.py
       - .github/workflows/container-smoke.yml
       - .github/workflows/publish-container.yml
       - scripts/smoke_container.py
@@ -51,6 +66,8 @@ jobs:
           push: false
           load: true
           tags: wireshark-mcp:ci
+          build-args: |
+            INSTALL_LOCAL=1
 
       - name: Verify architecture, CLI, TShark and non-root user
         env:

@@ -34,7 +34,10 @@ from mcp.server import MCPServer
 from wireshark_mcp.tools.analyze import make_analyze_tools, supported_protocols
 from wireshark_mcp.tools.registry import ToolRegistry
 
-pytestmark = pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not installed")
+pytestmark = [
+    pytest.mark.real_wireshark,
+    pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not installed"),
+]
 
 
 @pytest.fixture(scope="module")

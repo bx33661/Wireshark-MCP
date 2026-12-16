@@ -16,12 +16,22 @@ assert SPEC and SPEC.loader
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 
-needs_tshark = pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not installed")
+
+def needs_tshark(fn):  # type: ignore[no-untyped-def]
+    return pytest.mark.real_wireshark(
+        pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not installed")(fn)
+    )
 
 
 def _harness(*args: str) -> str:
     completed = subprocess.run(
-        [sys.executable, str(SCRIPT), *args], capture_output=True, text=True, check=True, cwd=ROOT
+        [sys.executable, str(SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+        cwd=ROOT,
     )
     return completed.stdout
 
@@ -95,6 +105,8 @@ def test_recorded_calls_score_through_the_evaluator(tmp_path: Path) -> None:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             cwd=ROOT,
         )
