@@ -145,6 +145,7 @@ def make_yara_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                     f"Failed to export {protocol} objects: {err.get('message', 'unknown')}",
                     error_type=err.get("type", "ToolError"),
                 )
+            capture_truncated = bool(wrapped.get("truncated"))
 
             staging_path = Path(staging_dir)
             files = sorted(f for f in staging_path.iterdir() if f.is_file())
@@ -242,6 +243,8 @@ def make_yara_tools(client: TSharkClient) -> list[tuple[str, Any]]:
             else:
                 output.append(f"{OK} No YARA matches in {len(files)} exported {protocol} file(s)")
 
+            if capture_truncated:
+                output.insert(0, f"{WARN} Capture is cut short; objects after the cut were not exported or scanned")
             if scan_errors:
                 output.append(f"{WARN} {scan_errors} exported file(s) could not be scanned; result is incomplete")
 
@@ -256,10 +259,11 @@ def make_yara_tools(client: TSharkClient) -> list[tuple[str, Any]]:
                 data={"findings": findings, "summary": "\n".join(output)},
                 scope={"pcap_file": pcap_file, "protocol": protocol},
                 coverage={
-                    "status": "partial" if scan_errors else "complete",
+                    "status": "partial" if scan_errors or capture_truncated else "complete",
                     "files": len(files),
                     "scan_errors": scan_errors,
                 },
+                truncated=True if capture_truncated else None,
             )
 
         finally:
