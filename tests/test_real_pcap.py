@@ -548,3 +548,36 @@ async def test_oversized_tcp_segment_is_visible_to_quick_analysis(tmp_path: Path
         f"tshark -n -r {shlex.quote(str(oversized))} -Y 'tcp.len > 536'"
     ]
     assert over["data"]["findings"][0]["details"]["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_real_pcap_export_objects_lists_saved_files(tmp_path: Path) -> None:
+    from fixtures.generate_pcaps import make_ethernet_frame, make_pcap_header, make_pcap_packet, make_tcp_packet
+
+    client_ip, server_ip = "10.0.0.5", "203.0.113.10"
+    request = b"GET /setup.exe HTTP/1.1\r\nHost: files.example\r\n\r\n"
+    response = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 12\r\n\r\nhello object"
+    packets = [
+        make_tcp_packet(client_ip, server_ip, 40000, 80, 0x18, request, seq=1, ack=1),
+        make_tcp_packet(server_ip, client_ip, 80, 40000, 0x18, response, seq=1, ack=1 + len(request)),
+        make_tcp_packet(client_ip, server_ip, 40000, 80, 0x10, seq=1 + len(request), ack=1 + len(response)),
+    ]
+    capture = make_pcap_header() + b"".join(make_pcap_packet(make_ethernet_frame(p), sec=1) for p in packets)
+    complete, cut_short = tmp_path / "complete.pcap", tmp_path / "cut-short.pcap"
+    complete.write_bytes(capture)
+    cut_short.write_bytes(capture[:-10])
+    cut_in_first_packet = tmp_path / "cut-in-first-packet.pcap"
+    cut_in_first_packet.write_bytes(capture[: 24 + 16 + 10])
+    dest = tmp_path / "exports"
+    client = TSharkClient(allowed_dirs=[str(tmp_path)])
+
+    first = json.loads(await client.export_objects(str(complete), "http", str(dest)))
+    second = json.loads(await client.export_objects(str(cut_short), "http", str(dest)))
+    third = json.loads(await client.export_objects(str(cut_in_first_packet), "http", str(dest)))
+
+    assert first["data"] == f"Exported 1 http object(s) to {dest}\nsetup.exe (12 bytes)"
+    assert second["data"] == f"Exported 1 http object(s) to {dest}\nsetup(1).exe (12 bytes)"
+    assert second["truncated"] is True
+    assert third["error"]["message"] == "The capture is cut short and no http objects were exported"
+    assert sorted(path.name for path in dest.iterdir()) == ["setup(1).exe", "setup.exe"]
+    assert (dest / "setup.exe").read_bytes() == (dest / "setup(1).exe").read_bytes() == b"hello object"

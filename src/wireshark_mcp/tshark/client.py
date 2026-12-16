@@ -885,7 +885,10 @@ class WiresharkSuiteClient(
                 # while the rows dissected so far stay valid, and stderr carries the
                 # "cut short" note. Downgrade to a success envelope with that note
                 # instead of failing every tool on an otherwise usable capture.
-                if self._is_capture_short_read(binary, proc.returncode, error) and final_output:
+                # Object export writes files and prints nothing, so it has no rows to check.
+                if self._is_capture_short_read(binary, proc.returncode, error) and (
+                    final_output or "--export-objects" in cmd
+                ):
                     truncated = True
                     logger.warning(
                         "tshark reported a truncated capture (exit %d); returning partial output: %s",

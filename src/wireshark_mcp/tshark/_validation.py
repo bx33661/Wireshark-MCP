@@ -18,6 +18,31 @@ _WINDOWS_RESERVED_NAMES = frozenset(
 )
 
 
+def unused_path(directory: Path, name: str) -> Path:
+    """Return a free path in directory, adding ``(N)`` to name if taken and keeping it within 255 bytes."""
+    target = directory / name
+    stem, extension = os.path.splitext(name)
+    number = 1
+    while os.path.lexists(target):
+        ending = f"({number}){extension[:16]}"
+        while len(os.fsencode(stem + ending)) > 255:
+            stem = stem[:-1]
+        target = directory / f"{stem}{ending}"
+        number += 1
+    return target
+
+
+def claim_unused_path(directory: Path, name: str) -> Path:
+    """Create an empty file at a free path in directory and return it, so no other writer takes that name."""
+    while True:
+        target = unused_path(directory, name)
+        try:
+            os.close(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            continue
+        return target
+
+
 class ValidationMixin:
     """Path sandbox, file existence, and protocol whitelist validation."""
 
