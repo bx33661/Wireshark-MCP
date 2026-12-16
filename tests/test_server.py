@@ -6,6 +6,7 @@ import sys
 import time
 import urllib.request
 from importlib import metadata
+from types import SimpleNamespace
 
 import pytest
 from mcp import Client
@@ -22,7 +23,11 @@ class TestWindowsEventLoop:
         applied: list[object] = []
 
         monkeypatch.setattr(server.sys, "platform", "darwin")
-        monkeypatch.setattr(server.asyncio, "set_event_loop_policy", lambda policy: applied.append(policy))
+        monkeypatch.setattr(
+            server,
+            "asyncio",
+            SimpleNamespace(set_event_loop_policy=lambda policy: applied.append(policy)),
+        )
 
         server._configure_windows_event_loop()
 
@@ -35,9 +40,15 @@ class TestWindowsEventLoop:
         applied: list[object] = []
 
         monkeypatch.setattr(server.sys, "platform", "win32")
-        monkeypatch.setattr(server.asyncio, "WindowsProactorEventLoopPolicy", FakePolicy, raising=False)
-        monkeypatch.setattr(server.asyncio, "get_event_loop_policy", lambda: object())
-        monkeypatch.setattr(server.asyncio, "set_event_loop_policy", lambda policy: applied.append(policy))
+        monkeypatch.setattr(
+            server,
+            "asyncio",
+            SimpleNamespace(
+                WindowsProactorEventLoopPolicy=FakePolicy,
+                get_event_loop_policy=lambda: object(),
+                set_event_loop_policy=lambda policy: applied.append(policy),
+            ),
+        )
 
         server._configure_windows_event_loop()
 
@@ -52,9 +63,15 @@ class TestWindowsEventLoop:
         applied: list[object] = []
 
         monkeypatch.setattr(server.sys, "platform", "win32")
-        monkeypatch.setattr(server.asyncio, "WindowsProactorEventLoopPolicy", FakePolicy, raising=False)
-        monkeypatch.setattr(server.asyncio, "get_event_loop_policy", lambda: current_policy)
-        monkeypatch.setattr(server.asyncio, "set_event_loop_policy", lambda policy: applied.append(policy))
+        monkeypatch.setattr(
+            server,
+            "asyncio",
+            SimpleNamespace(
+                WindowsProactorEventLoopPolicy=FakePolicy,
+                get_event_loop_policy=lambda: current_policy,
+                set_event_loop_policy=lambda policy: applied.append(policy),
+            ),
+        )
 
         server._configure_windows_event_loop()
 
