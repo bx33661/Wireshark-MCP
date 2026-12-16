@@ -100,12 +100,17 @@ jobs:
         cache: pip
         cache-dependency-path: pyproject.toml
 
+    - name: Upgrade pip
+      run: python -m pip install --upgrade pip
+
     - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install .[dev]
-        python scripts/sync_skills.py
-        python scripts/sync_skills.py --check --require-installed
+      run: pip install .[dev]
+
+    - name: Sync skills
+      run: python scripts/sync_skills.py
+
+    - name: Verify skill sync
+      run: python scripts/sync_skills.py --check --require-installed
 
     - name: Run minimal-install tests with coverage
       run: |
@@ -173,6 +178,9 @@ jobs:
     name: TShark integration (Windows)
     runs-on: windows-latest
     timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -185,16 +193,22 @@ jobs:
         cache: pip
         cache-dependency-path: pyproject.toml
 
+    - name: Upgrade pip
+      run: python -m pip install --upgrade pip
+
     - name: Install dependencies (full extras)
-      run: |
-        python -m pip install --upgrade pip
-        pip install .[dev,all]
-        python scripts/sync_skills.py
-        python scripts/sync_skills.py --check --require-installed
+      run: pip install .[dev,all]
+
+    - name: Sync skills
+      run: python scripts/sync_skills.py
+
+    - name: Verify skill sync
+      run: python scripts/sync_skills.py --check --require-installed
 
     - name: Install Wireshark CLI tools
-      shell: powershell
       run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
         choco install wireshark --version 4.6.8 --yes --no-progress
         $wiresharkDir = Join-Path ${env:ProgramFiles} "Wireshark"
         $wiresharkDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
@@ -204,14 +218,19 @@ jobs:
         & (Join-Path $wiresharkDir "mergecap.exe") -v
         & (Join-Path $wiresharkDir "text2pcap.exe") -v
 
+    - name: Generate PCAP fixtures
+      run: python tests/fixtures/generate_pcaps.py
+
     - name: Run full Windows test and integration suite
       env:
         WIRESHARK_MCP_REQUIRE_REAL_TOOLS: "1"
-      run: |
-        python tests/fixtures/generate_pcaps.py
-        pytest tests/ -v -rs
-        python scripts/check_skill_installation.py --require-engine --output installed-skill-smoke.json
-        wireshark-mcp doctor --format json
+      run: pytest tests/ -v -rs
+
+    - name: Validate installed skill discovery
+      run: python scripts/check_skill_installation.py --require-engine --output installed-skill-smoke.json
+
+    - name: Run doctor check
+      run: wireshark-mcp doctor --format json
 
   package-smoke:
     name: Package smoke (${{ matrix.os }})
@@ -235,9 +254,7 @@ jobs:
         cache-dependency-path: pyproject.toml
 
     - name: Install build tools
-      run: |
-        python -m pip install --upgrade pip
-        pip install build
+      run: python -m pip install --upgrade pip build
 
     - name: Build package
       run: python -m build

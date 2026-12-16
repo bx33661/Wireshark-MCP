@@ -661,10 +661,10 @@ async def test_every_public_tool_executes_cleanly_through_mcp(tmp_path: Path, mo
             assert isinstance(iface_payload.get("data"), str)
         else:
             assert iface_payload["error"].get("type") in {
-                "CommandError",
+                "ExecutionError",
                 "ToolUnavailable",
                 "PermissionDenied",
-                "Timeout",
+                "TimeoutError",
             }, f"wireshark_list_interfaces unexpected error payload: {iface_payload}"
 
         # ── Differential ground-truth oracle against direct tshark ──
