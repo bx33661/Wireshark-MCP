@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
 import re
+import shutil
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -27,6 +31,22 @@ class SuiteOpsMixin(_ClientProtocol):
             return validation
 
         output_path = Path(self._safe_cli_path(output_file))
+        if output_path.is_symlink():
+            return {
+                "success": False,
+                "error": {
+                    "type": "InvalidParameter",
+                    "message": "Output path is a symbolic link. Choose a regular file path.",
+                },
+            }
+        if output_path.exists() and not os.access(output_path, os.W_OK):
+            return {
+                "success": False,
+                "error": {
+                    "type": "InvalidParameter",
+                    "message": "Output file exists and is not writable. Choose a different output file.",
+                },
+            }
         try:
             if output_path.exists() and any(
                 output_path.samefile(self._safe_cli_path(input_file)) for input_file in input_files
@@ -44,6 +64,56 @@ class SuiteOpsMixin(_ClientProtocol):
                 "error": {"type": "InvalidParameter", "message": "Could not compare output and input files"},
             }
         return validation
+
+    def _partial_path(self, output_file: str) -> str:
+        """Return a short hidden path next to output_file, keeping the suffixes that select compression."""
+        out = Path(self._safe_cli_path(output_file))
+        suffix = "".join(s for s in out.suffixes[-2:] if len(s) <= 8)
+        return str(out.with_name(f".partial-{uuid.uuid4().hex[:12]}{suffix}"))
+
+    async def _run_and_publish(self, cmd: list[str], partial: str, output_file: str) -> str:
+        """Run cmd and move its output from partial to output_file only if it succeeded."""
+        try:
+            result = await self._run_command(cmd)
+            parsed = json.loads(result)
+            if not parsed.get("success"):
+                parsed["error"]["message"] += f"; nothing was saved to {output_file}"
+                return json.dumps(parsed)
+            if not os.path.exists(partial):
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error": {"type": "ExecutionError", "message": f"No output was written to {output_file}"},
+                    }
+                )
+            safe_out = self._safe_cli_path(output_file)
+            await self._replace_output(partial, safe_out)
+            self._cache.invalidate_file(safe_out)
+            return result
+        except OSError as exc:
+            return json.dumps(
+                {
+                    "success": False,
+                    "error": {"type": "ExecutionError", "message": f"Could not save {output_file}: {exc}"},
+                }
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(partial)
+
+    @staticmethod
+    async def _replace_output(partial: str, safe_out: str, attempts: int = 5) -> None:
+        """Move partial onto safe_out, keeping an existing output's mode and waiting out brief Windows locks."""
+        if os.name != "nt" and os.path.exists(safe_out):
+            shutil.copymode(safe_out, partial)
+        for attempt in range(attempts):
+            try:
+                os.replace(partial, safe_out)
+                return
+            except PermissionError:
+                if attempt + 1 >= attempts:
+                    raise
+                await asyncio.sleep(0.05 * (attempt + 1))
 
     async def get_file_info(self, pcap_file: str) -> str:
         """Capinfos: Get file metadata."""
@@ -74,8 +144,9 @@ class SuiteOpsMixin(_ClientProtocol):
             return json.dumps(output_validation)
 
         mergecap_path = self._get_checked_tool_path("mergecap")
-        cmd = [mergecap_path, "-w", self._safe_cli_path(output_file)] + [self._safe_cli_path(f) for f in input_files]
-        return await self._run_command(cmd)
+        partial = self._partial_path(output_file)
+        cmd = [mergecap_path, "-w", partial] + [self._safe_cli_path(f) for f in input_files]
+        return await self._run_and_publish(cmd, partial, output_file)
 
     async def editcap_trim(
         self,
@@ -103,8 +174,9 @@ class SuiteOpsMixin(_ClientProtocol):
             cmd.extend(["-A", start_time])
         if stop_time:
             cmd.extend(["-B", stop_time])
-        cmd.extend([self._safe_cli_path(input_file), self._safe_cli_path(output_file)])
-        return await self._run_command(cmd)
+        partial = self._partial_path(output_file)
+        cmd.extend([self._safe_cli_path(input_file), partial])
+        return await self._run_and_publish(cmd, partial, output_file)
 
     async def editcap_split(
         self,
@@ -161,8 +233,9 @@ class SuiteOpsMixin(_ClientProtocol):
             return json.dumps(output_validation)
 
         editcap_path = self._get_checked_tool_path("editcap")
-        cmd = [editcap_path, "-t", str(seconds), self._safe_cli_path(input_file), self._safe_cli_path(output_file)]
-        return await self._run_command(cmd)
+        partial = self._partial_path(output_file)
+        cmd = [editcap_path, "-t", str(seconds), self._safe_cli_path(input_file), partial]
+        return await self._run_and_publish(cmd, partial, output_file)
 
     async def editcap_deduplicate(self, input_file: str, output_file: str, duplicate_window: int = 5) -> str:
         """Editcap: Remove duplicate packets using a configurable packet window."""
@@ -179,14 +252,15 @@ class SuiteOpsMixin(_ClientProtocol):
             return json.dumps(output_validation)
 
         editcap_path = self._get_checked_tool_path("editcap")
+        partial = self._partial_path(output_file)
         cmd = [
             editcap_path,
             "-D",
             str(duplicate_window),
             self._safe_cli_path(input_file),
-            self._safe_cli_path(output_file),
+            partial,
         ]
-        return await self._run_command(cmd)
+        return await self._run_and_publish(cmd, partial, output_file)
 
     async def editcap_extract_frames(self, input_file: str, output_file: str, frame_ranges: str) -> str:
         """Editcap: Extract specific frame ranges to a new pcap (-r)."""
@@ -227,8 +301,9 @@ class SuiteOpsMixin(_ClientProtocol):
 
         safe_out = self._safe_cli_path(output_file)
         editcap_path = self._get_checked_tool_path("editcap")
-        cmd = [editcap_path, "-r", self._safe_cli_path(input_file), safe_out] + frame_tokens
-        result = await self._run_command(cmd)
+        partial = self._partial_path(output_file)
+        cmd = [editcap_path, "-r", self._safe_cli_path(input_file), partial] + frame_tokens
+        result = await self._run_and_publish(cmd, partial, output_file)
 
         ok, text = self._unwrap(result)
         if ok and os.path.exists(safe_out):
@@ -278,8 +353,9 @@ class SuiteOpsMixin(_ClientProtocol):
             return json.dumps(output_validation)
 
         safe_out = self._safe_cli_path(output_file)
-        cmd = [self.tshark_path, "-r", self._safe_cli_path(input_file), "-Y", display_filter, "-w", safe_out]
-        result = await self._run_command(cmd)
+        partial = self._partial_path(output_file)
+        cmd = [self.tshark_path, "-r", self._safe_cli_path(input_file), "-Y", display_filter, "-w", partial]
+        result = await self._run_and_publish(cmd, partial, output_file)
 
         ok, text = self._unwrap(result)
         if ok and os.path.exists(safe_out):

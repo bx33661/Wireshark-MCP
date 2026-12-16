@@ -82,6 +82,10 @@ class MockTSharkClient(TSharkClient):
             return super()._validate_output_path(filepath)
         return {"success": True}
 
+    async def _run_and_publish(self, cmd: list[str], partial: str, output_file: str) -> str:
+        """Commands are not run here, so there is no output to move into place."""
+        return await self._run_command(cmd)
+
     def _validate_output_dir(self, dirpath: str) -> dict[str, Any]:
         """Allow directory checks in mock mode unless a path sandbox is configured."""
         if self._allowed_dirs:

@@ -362,6 +362,35 @@ async def test_real_pcap_truncated_capture_returns_partial_rows_with_warning(pca
 
 
 @pytest.mark.asyncio
+async def test_real_pcap_failed_merge_keeps_the_existing_output(tmp_path: Path) -> None:
+    if shutil.which("mergecap") is None:
+        pytest.skip("mergecap not installed")
+    from fixtures.generate_pcaps import make_ethernet_frame, make_pcap_header, make_pcap_packet, make_udp_packet
+
+    frames = [
+        make_ethernet_frame(make_udp_packet("10.0.0.5", "10.0.0.9", 5000, 514, b"syslog %d" % n)) for n in range(5)
+    ]
+    records = [make_pcap_packet(frame, sec=n) for n, frame in enumerate(frames)]
+    # A record claiming 10 MB makes mergecap stop with an error after writing part of the merge.
+    damaged_record = records[2][:8] + (10_000_000).to_bytes(4, "little") * 2 + records[2][16:]
+    complete, damaged = tmp_path / "complete.pcap", tmp_path / "damaged.pcap"
+    complete.write_bytes(make_pcap_header() + b"".join(records))
+    damaged.write_bytes(make_pcap_header() + b"".join(records[:2] + [damaged_record] + records[3:]))
+    output = tmp_path / "merged.pcap"
+    client = TSharkClient(allowed_dirs=[str(tmp_path)])
+
+    merged = json.loads(await client.merge_pcap_files(str(output), [str(complete), str(complete)]))
+    saved = output.read_bytes()
+    failed = json.loads(await client.merge_pcap_files(str(output), [str(complete), str(damaged)]))
+
+    assert merged["success"] is True
+    assert failed["success"] is False
+    assert failed["error"]["message"].endswith(f"nothing was saved to {output}")
+    assert output.read_bytes() == saved
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["complete.pcap", "damaged.pcap", "merged.pcap"]
+
+
+@pytest.mark.asyncio
 async def test_real_pcap_ble_pairing(pcap_fixtures: dict[str, str]) -> None:
     client = TSharkClient()
     handlers = make_ble_protocol_handlers(client)

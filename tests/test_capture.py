@@ -72,7 +72,7 @@ class TestFilterAndSave:
         result = await mock_client.filter_and_save("input.pcap", "output.pcap", "http")
         assert "-r input.pcap" in result
         assert "-Y http" in result
-        assert "-w output.pcap" in result
+        assert "-w .partial-" in result
 
 
 class TestWiresharkCaptureTool:

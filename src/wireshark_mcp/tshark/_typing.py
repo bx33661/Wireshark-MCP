@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from .cache import ResultCache
+
 FieldRowConsumer = Callable[[list[str]], None]
 
 
@@ -24,6 +26,7 @@ class _ClientProtocol(Protocol):
     """Shared interface that all tshark mixins can rely on at type-check time."""
 
     tshark_path: str
+    _cache: ResultCache
     VALID_ENDPOINT_TYPES: set[str]
     VALID_EXPORT_PROTOCOLS: set[str]
     VALID_STREAM_PROTOCOLS: set[str]
