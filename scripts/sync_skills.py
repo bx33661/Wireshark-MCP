@@ -35,6 +35,12 @@ def check_tree_matches(source: Path, destination: Path) -> bool:
     if not destination.exists():
         print(f"Destination does not exist: {destination}", file=sys.stderr)
         return False
+    if not destination.is_dir():
+        print(
+            f"{destination} is not a directory. Git checked out a symlink as a file. Run python scripts/sync_skills.py",
+            file=sys.stderr,
+        )
+        return False
 
     def contents(root: Path) -> dict[str, bytes]:
         return {
