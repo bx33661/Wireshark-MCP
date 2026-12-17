@@ -1,0 +1,29 @@
+name: PR Labeler
+
+on:
+  # Uses pull_request_target so fork PRs can be labeled without write access to
+  # repository contents. This workflow never checks out or executes PR code and
+  # loads .github/release-drafter.yml from the base branch through the GitHub API.
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    types: [opened, reopened, synchronize, edited]
+
+permissions: {}
+
+concurrency:
+  group: pr-labeler-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  autolabel:
+    name: Auto-label PR
+    if: github.repository == 'bx33661/Wireshark-MCP'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # Required to read .github/release-drafter.yml from the base branch.
+      pull-requests: write # Required to apply existing labels to pull requests.
+    steps:
+      - name: Apply pull request labels
+        uses: release-drafter/release-drafter/autolabeler@219950ee989b0cc9e6515de35a006bb6686309b7 # v8.0.0
+        with:
+          config-name: release-drafter.yml

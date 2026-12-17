@@ -1,0 +1,233 @@
+# Shared configuration for:
+# - .github/workflows/pr-labeler.yml (release-drafter/release-drafter/autolabeler)
+# - .github/workflows/release-drafter.yml (release-drafter/release-drafter)
+#
+# Reference: https://github.com/release-drafter/release-drafter (v8 schema)
+
+name-template: 'v$RESOLVED_VERSION'
+tag-template: 'v$RESOLVED_VERSION'
+
+change-template: '- $CHANGE_TITLE ($CHANGE_REFERENCE) $CHANGE_AUTHORS'
+change-title-escapes: '\<*_&'
+change-authors-exclude-bots: true
+
+exclude-contributors:
+  - 'dependabot[bot]'
+  - 'github-actions[bot]'
+
+sort-by: 'date'
+sort-direction: 'descending'
+
+# Keep manually applied labels intact when PR titles or commits are updated.
+sync-labels: false
+
+autolabeler:
+  # --- Change type labels (from PR title / branch) ---
+  - labels: ['breaking']
+    title:
+      - '/^[a-z]+(\([^)]+\))?!:/i'
+
+  - labels: ['security']
+    title:
+      - '/^(security|sec)(\([^)]+\))?!?:/i'
+      - '/^[a-z]+\(security\)!?:/i'
+    branch:
+      - '/^(security|sec)\//i'
+
+  - labels: ['enhancement']
+    title:
+      - '/^feat(\([^)]+\))?!?:/i'
+    branch:
+      - '/^(feat|feature)\//i'
+
+  - labels: ['bug']
+    title:
+      - '/^fix(\([^)]+\))?!?:/i'
+    branch:
+      - '/^(fix|bugfix|hotfix)\//i'
+
+  - labels: ['dependencies']
+    title:
+      - '/^(chore|build)\(deps(-dev)?\)!?:/i'
+      - '/^deps(\([^)]+\))?!?:/i'
+
+  # --- Area labels (from changed paths / conventions) ---
+  - labels: ['core']
+    files:
+      - 'src/wireshark_mcp/**'
+      - '!src/wireshark_mcp/index'
+      - '!src/wireshark_mcp/index/**'
+      - '!src/wireshark_mcp/installer'
+      - '!src/wireshark_mcp/installer/**'
+
+  - labels: ['index']
+    files:
+      - 'src/wireshark_mcp/index/**'
+
+  - labels: ['installer']
+    files:
+      - 'src/wireshark_mcp/installer/**'
+      - '/pyproject.toml'
+      - '/server.json'
+
+  - labels: ['skills']
+    files:
+      - 'skills/**'
+      - '.claude-plugin/**'
+      - '.codex-plugin/**'
+      - '.agents/**'
+      - '.claude/**'
+      - '.github/skills/**'
+      - '.github/prompts/**'
+      - '.github/copilot-instructions.md'
+      - '/skills-lock.json'
+      - 'scripts/sync_skills.py'
+      - 'scripts/check_plugin_package.py'
+      - 'scripts/check_skill_installation.py'
+      - 'scripts/check_skill_package.py'
+      - 'scripts/smoke_plugin_runtime.py'
+
+  - labels: ['docker']
+    files:
+      - '/Dockerfile'
+      - '/.dockerignore'
+      - 'scripts/smoke_container.py'
+      - '.github/workflows/container-smoke.yml'
+      - '.github/workflows/publish-container.yml'
+
+  - labels: ['ci']
+    files:
+      - '.github/workflows/**'
+      - '.github/dependabot.yml'
+      - '.github/release-drafter.yml'
+      - '/.pre-commit-config.yaml'
+    title:
+      - '/^ci(\([^)]+\))?!?:/i'
+    branch:
+      - '/^ci\//i'
+
+  - labels: ['tests']
+    files:
+      - 'tests/**'
+      - 'evals/**'
+      - 'scripts/agent_eval_harness.py'
+      - 'scripts/benchmark_*.py'
+      - 'scripts/evaluate_agent_traffic.py'
+      - 'scripts/compare_agent_traffic.py'
+      - 'scripts/check_agent_matrix.py'
+    title:
+      - '/^test(\([^)]+\))?!?:/i'
+
+  - labels: ['documentation']
+    files:
+      - 'docs/**'
+      - '/README.md'
+      - '/README_zh.md'
+      - '/ROADMAP.md'
+      - '/ROADMAP_zh.md'
+      - '/CONTRIBUTING.md'
+      - '/SECURITY.md'
+    title:
+      - '/^docs(\([^)]+\))?!?:/i'
+    branch:
+      - '/^docs?\//i'
+
+categories:
+  - type: 'pre-exclude'
+    when:
+      label: 'skip-changelog'
+
+  - title: 'Breaking Changes'
+    semver-increment: 'major'
+    exclusive: true
+    when:
+      - label: 'breaking'
+      - conventional:
+          breaking: true
+
+  - title: 'Security & Hardening'
+    semver-increment: 'patch'
+    exclusive: true
+    when:
+      - label: 'security'
+      - conventional:
+          type: 'security'
+      - conventional:
+          scope: 'security'
+
+  - title: 'Features & Enhancements'
+    semver-increment: 'minor'
+    exclusive: true
+    when:
+      - label: 'enhancement'
+      - conventional:
+          type: 'feat'
+
+  - title: 'Bug Fixes'
+    semver-increment: 'patch'
+    exclusive: true
+    when:
+      - label: 'bug'
+      - conventional:
+          type: 'fix'
+
+  - title: 'Skills, Plugins & Distribution'
+    semver-increment: 'patch'
+    exclusive: true
+    when:
+      labels:
+        - 'skills'
+        - 'docker'
+        - 'installer'
+
+  - title: 'Documentation'
+    semver-increment: 'patch'
+    exclusive: true
+    when:
+      - label: 'documentation'
+      - conventional:
+          type: 'docs'
+
+  - title: 'Dependencies'
+    semver-increment: 'patch'
+    exclusive: true
+    collapse-after: 5
+    when:
+      label: 'dependencies'
+
+  - title: 'CI, Tests & Maintenance'
+    semver-increment: 'patch'
+    exclusive: true
+    collapse-after: 8
+    when:
+      - labels:
+          - 'ci'
+          - 'tests'
+      - conventional:
+          types:
+            - 'ci'
+            - 'test'
+            - 'chore'
+            - 'refactor'
+            - 'build'
+            - 'perf'
+            - 'style'
+
+  - title: 'Other Changes'
+    semver-increment: 'patch'
+
+  - type: 'version-resolver'
+    semver-increment: 'patch'
+
+category-template: '### $TITLE'
+
+template: |
+  > Draft auto-generated from merged pull requests. Before publishing, reconcile with `changelog/unreleased.md` and ensure `pyproject.toml` matches the release tag.
+
+  ## What's Changed
+
+  $CHANGES
+
+  **Contributors**: $CONTRIBUTORS
+
+  **Full Changelog**: https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...$RESOLVED_TAG
