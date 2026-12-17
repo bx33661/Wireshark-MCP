@@ -49,6 +49,9 @@ def _get_baseline_stderr_lines(binary_path: str) -> frozenset[str]:
     kwargs: dict[str, Any] = {
         "capture_output": True,
         "text": True,
+        # tshark writes UTF-8. Locale decoding (GBK on Chinese Windows) drops stderr.
+        "encoding": "utf-8",
+        "errors": "replace",
         "stdin": subprocess.DEVNULL,
         "timeout": 3,
     }

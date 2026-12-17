@@ -54,7 +54,7 @@
 3. 执行：
 
 ```sh
-pip install wireshark-mcp
+uv tool install wireshark-mcp
 wireshark-mcp --version
 wireshark-mcp doctor
 wireshark-mcp clients
@@ -76,7 +76,7 @@ wireshark-mcp config
 3. 执行：
 
 ```sh
-pip install wireshark-mcp
+uv tool install wireshark-mcp
 wireshark-mcp --version
 wireshark-mcp doctor
 wireshark-mcp clients
@@ -98,7 +98,7 @@ wireshark-mcp config
 3. 在 PowerShell 或命令提示符里执行：
 
 ```powershell
-py -m pip install wireshark-mcp
+uv tool install wireshark-mcp
 wireshark-mcp --version
 wireshark-mcp doctor
 wireshark-mcp clients
