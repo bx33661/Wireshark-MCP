@@ -327,7 +327,7 @@ class SuiteOpsMixin(_ClientProtocol):
         if not validation["success"]:
             return json.dumps(validation)
 
-        output_validation = self._validate_output_path(output_file)
+        output_validation = self._validate_capture_output(output_file, (input_text_file,))
         if not output_validation["success"]:
             return json.dumps(output_validation)
 
