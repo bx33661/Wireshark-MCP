@@ -126,6 +126,26 @@ class TestExfiltrationDetection:
         assert "internal/RFC1918" in parsed["data"]["summary"]
 
     @pytest.mark.asyncio
+    async def test_exfil_returns_the_error_when_every_check_fails(self) -> None:
+        from unittest.mock import AsyncMock
+
+        from wireshark_mcp.tools.anomaly import make_anomaly_tools
+        from wireshark_mcp.tools.envelope import error_response, parse_tool_result, success_response
+
+        missing = error_response("File not found: x.pcap", error_type="FileNotFound")
+        mock_client = AsyncMock()
+        mock_client.extract_fields.side_effect = [missing, missing]
+        tools = dict(make_anomaly_tools(mock_client))
+        parsed = parse_tool_result(await tools["wireshark_detect_exfiltration"]("x.pcap"))
+        assert parsed["success"] is False
+        assert parsed["error"]["type"] == "FileNotFound"
+
+        mock_client.extract_fields.side_effect = [error_response("timed out"), success_response("")]
+        parsed = parse_tool_result(await tools["wireshark_detect_exfiltration"]("x.pcap"))
+        assert parsed["success"] is True
+        assert parsed["coverage"]["failed_checks"] == ["TCP payload volume"]
+
+    @pytest.mark.asyncio
     async def test_exfil_checks_dns_length(self, mock_client: MockTSharkClient) -> None:
         result = await mock_client.extract_fields(
             "test.pcap",

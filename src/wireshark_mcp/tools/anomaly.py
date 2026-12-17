@@ -226,6 +226,8 @@ def make_anomaly_tools(client: TSharkClient) -> list[tuple[str, Any]]:
             limit=LONG_DNS_LIMIT,
         )
         tcp_wrapped, dns_wrapped = (parse_tool_result(item) for item in await asyncio.gather(tcp_task, dns_task))
+        if not tcp_wrapped["success"] and not dns_wrapped["success"]:
+            return normalize_tool_result(tcp_wrapped)
 
         warnings: list[str] = []
         failed_checks: list[str] = []
