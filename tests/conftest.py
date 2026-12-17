@@ -146,11 +146,14 @@ class MockTSharkClient(TSharkClient):
         offset_lines: int = 0,
         timeout: int = 30,
         stream_limit: bool = False,
+        *,
+        accept_interface_listing: bool = False,
     ) -> str:
         self._last_cmd = cmd
         self._last_limit_lines = limit_lines
         self._last_offset_lines = offset_lines
         self._last_stream_limit = stream_limit
+        self._last_accept_interface_listing = accept_interface_listing
         self._commands.append(list(cmd))
         # Mirror the real client's contract: always return a success envelope.
         return self._ok("CMD: " + " ".join(cmd))

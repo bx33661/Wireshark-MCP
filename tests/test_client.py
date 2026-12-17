@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from wireshark_mcp.tshark._capability import parse_suite_version
-from wireshark_mcp.tshark.client import TSharkClient
+from wireshark_mcp.tshark.client import TSharkClient, _windows_long_path_mismatch
 
 
 class TestValidation:
@@ -90,6 +90,31 @@ class TestValidation:
         monkeypatch.setattr("wireshark_mcp.tshark._validation.sys.platform", "win32")
 
         assert TSharkClient._is_unsafe_windows_path(r"C:\captures\trace.pcapng") is False
+
+    def test_long_existing_windows_path_explains_max_path(self, monkeypatch) -> None:
+        monkeypatch.setattr("wireshark_mcp.tshark.client.sys.platform", "win32")
+        long_name = "C:\\" + ("p" * 300) + "\\trace.pcap"
+        monkeypatch.setattr(Path, "is_file", lambda self: str(self) == long_name)
+
+        message = _windows_long_path_mismatch(
+            ["tshark", "-r", long_name],
+            'tshark: The file "trace.pcap" doesn\'t exist.',
+        )
+
+        assert message is not None
+        assert "MAX_PATH" in message
+        assert str(len(long_name)) in message
+
+    def test_missing_short_windows_path_stays_a_normal_failure(self, monkeypatch) -> None:
+        monkeypatch.setattr("wireshark_mcp.tshark.client.sys.platform", "win32")
+
+        assert (
+            _windows_long_path_mismatch(
+                ["tshark", "-r", r"C:\missing.pcap"],
+                'tshark: The file "missing.pcap" doesn\'t exist.',
+            )
+            is None
+        )
 
 
 class TestSandbox:

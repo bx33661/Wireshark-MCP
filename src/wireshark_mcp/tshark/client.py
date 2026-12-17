@@ -31,6 +31,7 @@ from .cache import ResultCache
 logger = logging.getLogger("wireshark_mcp")
 
 _BASELINE_STDERR_CACHE: dict[str, frozenset[str]] = {}
+_INTERFACE_LINE = re.compile(r"^\d+\.\s+\S+", re.MULTILINE)
 
 
 def _get_baseline_stderr_lines(binary_path: str) -> frozenset[str]:
@@ -49,6 +50,9 @@ def _get_baseline_stderr_lines(binary_path: str) -> frozenset[str]:
     kwargs: dict[str, Any] = {
         "capture_output": True,
         "text": True,
+        # tshark writes UTF-8. Locale decoding (GBK on Chinese Windows) drops stderr.
+        "encoding": "utf-8",
+        "errors": "replace",
         "stdin": subprocess.DEVNULL,
         "timeout": 3,
     }
@@ -63,6 +67,37 @@ def _get_baseline_stderr_lines(binary_path: str) -> frozenset[str]:
         lines = frozenset()
     _BASELINE_STDERR_CACHE[cache_key] = lines
     return lines
+
+
+_WINDOWS_MAX_PATH = 259
+
+
+def _windows_long_path_mismatch(cmd: list[str], diagnostics: str) -> str | None:
+    """Explain tshark reporting a visible file as missing on Windows.
+
+    Wireshark 4.6 still stops at the legacy MAX_PATH limit. Prefixing ``\\\\?\\``
+    does not help: tshark collapses that form and reports the file missing.
+    """
+    if sys.platform != "win32":
+        return None
+    lowered = diagnostics.lower()
+    if "doesn't exist" not in lowered and "does not exist" not in lowered:
+        return None
+    for arg in cmd[1:]:
+        if not arg or arg.startswith("-"):
+            continue
+        try:
+            path = Path(arg)
+            if len(str(path)) <= _WINDOWS_MAX_PATH or not path.is_file():
+                continue
+        except (OSError, ValueError):
+            continue
+        return (
+            f"The file exists, but tshark could not open it. The path is {len(str(path))} characters, "
+            "past the legacy Windows MAX_PATH limit of 259. Current tshark builds do not open these "
+            "paths, including paths prefixed with \\\\?\\."
+        )
+    return None
 
 
 class _StreamByteLimitError(Exception):
@@ -780,6 +815,8 @@ class WiresharkSuiteClient(
         offset_lines: int = 0,
         timeout: int = 30,
         stream_limit: bool = False,
+        *,
+        accept_interface_listing: bool = False,
     ) -> str:
         """Run command with error handling, validation, timeout, and caching."""
         pcap_file = self._extract_read_file(cmd)
@@ -895,15 +932,28 @@ class WiresharkSuiteClient(
                         proc.returncode,
                         safe_command,
                     )
+                elif accept_interface_listing and _INTERFACE_LINE.search(final_output or ""):
+                    # tshark -D prints extcap interfaces and then exits non-zero when
+                    # Npcap is absent. The interface rows are the result; stderr explains why
+                    # local adapters are missing.
+                    logger.warning(
+                        "Interface list exited %d; keeping stdout rows: %s",
+                        proc.returncode,
+                        safe_command,
+                    )
+                    stderr_note = self._filter_benign_stderr(cmd[0], error) if error else ""
+                    return self._ok(final_output, stderr_note)
                 else:
                     logger.warning("Command failed (exit %d): %s", proc.returncode, safe_command)
+                    diagnostics = self._redact_diagnostics(error or final_output, cmd)
+                    long_path = _windows_long_path_mismatch(cmd, diagnostics)
                     return json.dumps(
                         {
                             "success": False,
                             "error": {
                                 "type": "ExecutionError",
-                                "message": f"Command failed with exit code {proc.returncode}",
-                                "details": self._redact_diagnostics(error or final_output, cmd),
+                                "message": long_path or f"Command failed with exit code {proc.returncode}",
+                                "details": diagnostics,
                             },
                         }
                     )

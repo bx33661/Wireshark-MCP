@@ -926,6 +926,7 @@ def call(cell: Path, kind: str, rest: list[str]) -> int:
         status = "output_limit"
     call_id = f"c{len(trace['calls']) + 1}"
     result_name = f"results/{meta['trace_id']}.{call_id}.txt"
+    # Hash and persist the exact UTF-8 bytes so Windows text mode never rewrites LF to CRLF.
     output_bytes = output.encode("utf-8")
     (root / ".collector/traces" / meta["variant"] / result_name).write_bytes(output_bytes)
     coverage = _mcp_coverage(output, status) if kind == "mcp" else ("complete" if status == "completed" else "unknown")
