@@ -1,5 +1,6 @@
 """Tests for security tools and credential extraction."""
 
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from wireshark_mcp.mcp_app import cap_result_text
 from wireshark_mcp.tools.envelope import parse_tool_result, success_response
 from wireshark_mcp.tools.findings import mask_secret
 from wireshark_mcp.tools.security import make_security_tools
@@ -259,6 +261,45 @@ class TestExtractCredentials:
         assert [f["id"] for f in unsaved["data"]["findings"]] == [f["id"] for f in second["data"]["findings"]]
         assert all(f["details"]["saved_as"] is None for f in unsaved["data"]["findings"])
         assert [path.name for path in tmp_path.iterdir()] == ["exports"]
+
+    @pytest.mark.asyncio
+    async def test_yara_scan_reports_a_truncated_capture_as_partial(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from wireshark_mcp.tools import yara_scan
+
+        monkeypatch.setattr(yara_scan, "_YARA_AVAILABLE", True)
+        monkeypatch.setattr(
+            yara_scan, "_compiled_rules", SimpleNamespace(match=lambda _path: [SimpleNamespace(rule="Evil", meta={})])
+        )
+        cut_pcap = "/captures/" + "x" * 150 + "/cut.pcap"
+
+        async def fake_export(pcap: str, _proto: str, export_dir: str) -> str:
+            (Path(export_dir) / "evil.bin").write_bytes(b"evil")
+            if pcap == cut_pcap:
+                stderr = f'tshark: The file "{pcap}" appears to have been cut short in the middle of a packet.'
+                return json.dumps({"success": True, "data": "", "stderr": stderr, "truncated": True})
+            return json.dumps({"success": True, "data": "", "stderr": "other warning"})
+
+        client = TSharkClient(allowed_dirs=[str(tmp_path)])
+        monkeypatch.setattr(client, "export_objects", fake_export)
+        scan = dict(yara_scan.make_yara_tools(client))["wireshark_yara_scan"]
+
+        raw = await scan(cut_pcap)
+        cut = parse_tool_result(raw)
+        capped = json.loads(cap_result_text(raw, 1200))
+        whole = parse_tool_result(await scan("whole.pcap"))
+
+        assert cut["coverage"]["status"] == "partial"
+        assert cut["truncated"] is True
+        assert "Capture is cut short" in cut["data"]["summary"].splitlines()[0]
+        assert len(raw) > 1200
+        assert len(capped["data"]["findings"]) == 1
+        assert capped["coverage"]["status"] == "partial"
+        assert "Capture is cut short" in capped["data"]["summary"].splitlines()[0]
+        assert whole["coverage"]["status"] == "complete"
+        assert "truncated" not in whole
+        assert "cut short" not in whole["data"]["summary"]
 
 
 @pytest.mark.parametrize(
