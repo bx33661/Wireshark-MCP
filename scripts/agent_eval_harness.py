@@ -845,7 +845,15 @@ def call(cell: Path, kind: str, rest: list[str]) -> int:
         _validate_native_command(meta, rest)
         query = shlex.join(rest)
         try:
-            completed = subprocess.run(rest, capture_output=True, text=True, timeout=DEFAULT_TIMEOUT, check=False)
+            completed = subprocess.run(
+                rest,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=DEFAULT_TIMEOUT,
+                check=False,
+            )
             output = completed.stdout + (f"\n[stderr]\n{completed.stderr}" if completed.stderr.strip() else "")
             filters = [rest[i + 1] for i, arg in enumerate(rest[:-1]) if arg in ("-Y", "-R")]
             patterns = FAIL_FILTERS.get(meta["input_id"].removeprefix("synthetic://"), [])
@@ -911,7 +919,9 @@ def call(cell: Path, kind: str, rest: list[str]) -> int:
         status = "output_limit"
     call_id = f"c{len(trace['calls']) + 1}"
     result_name = f"results/{meta['trace_id']}.{call_id}.txt"
-    (root / ".collector/traces" / meta["variant"] / result_name).write_text(output, encoding="utf-8")
+    # Hash is taken from the LF string above. Windows write_text() would turn
+    # those newlines into CRLF and the evaluator would reject the artifact.
+    (root / ".collector/traces" / meta["variant"] / result_name).write_text(output, encoding="utf-8", newline="\n")
     coverage = _mcp_coverage(output, status) if kind == "mcp" else ("complete" if status == "completed" else "unknown")
     record: dict[str, Any] = {
         "id": call_id,
