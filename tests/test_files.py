@@ -122,6 +122,7 @@ class TestEditcapTools:
         ("editcap_trim", {}),
         ("editcap_time_shift", {"seconds": 1.0}),
         ("editcap_deduplicate", {}),
+        ("text2pcap_import", {}),
     ],
 )
 async def test_capture_writer_rejects_its_input_file(
