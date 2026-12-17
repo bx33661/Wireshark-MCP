@@ -50,7 +50,7 @@ tshark -n -r "$capture" -q -z 'follow,tcp,ascii,0'
 tshark -n -r "$capture" -q -z 'follow,http2,hex,0,1'
 ```
 
-Replace indices with observed anchors. TCP indices are zero-based. Registered families include TCP, UDP, DCCP, TLS, DTLS, HTTP, HTTP2, QUIC, MP2T, MPEG-PES and build-dependent USB/WebSocket additions. `-z help` can advertise entries such as SIP even where TShark has no implemented follow selector: discovery is not proof of operational support; check the manual and validate a real selector.
+Replace indices with observed anchors. TCP indices are zero-based. Registered families include TCP, UDP, DCCP, TLS, DTLS, HTTP, HTTP2, QUIC, MP2T, MPEG-PES and build-dependent FD/USB/WebSocket additions. `-z help` can advertise entries such as SIP even where TShark has no implemented follow selector: discovery is not proof of operational support; check the manual and validate a real selector.
 
 Modes include ascii, ebcdic, hex, raw (hexadecimal text, not automatically a binary file), utf-8 and yaml where supported. Text may contain newlines; direction markers and chunk byte lengths are part of the output grammar. Optional ranges select chunks, not frame numbers. Selectors are address:port pairs, a stream index, or parent/substream identifiers. HTTP2 needs parent TCP stream + HTTP2 stream ID; QUIC needs connection + stream identity. A UDP 5-tuple can include multiple QUIC connections and misses migration. TLS/DTLS and encrypted QUIC data require usable secrets for application content.
 

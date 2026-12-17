@@ -19,7 +19,10 @@ from wireshark_mcp.tools.stats import register_stats_tools
 from wireshark_mcp.tools.threat import make_threat_tools
 from wireshark_mcp.tshark.client import TSharkClient
 
-pytestmark = pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not installed")
+pytestmark = [
+    pytest.mark.real_wireshark,
+    pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not installed"),
+]
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "pcaps"
 

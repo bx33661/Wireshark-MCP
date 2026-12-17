@@ -225,6 +225,7 @@ class TestCapabilities:
         fallback_capabilities = mock_client.describe_capabilities()
         assert fallback_capabilities["_meta"]["capture_backend"] == "tshark"
 
+    @pytest.mark.real_wireshark
     @pytest.mark.asyncio
     async def test_check_capabilities_detects_real_tshark_when_installed(self) -> None:
         if shutil.which("tshark") is None:
@@ -1126,6 +1127,7 @@ class TestWave1SandboxCacheStreamingAndNative:
         assert ok_res["truncated"] is True
         assert "offset_lines=2" in ok_res["data"]
 
+    @pytest.mark.real_wireshark
     @pytest.mark.skipif(shutil.which("tshark") is None, reason="requires installed tshark")
     @pytest.mark.asyncio
     async def test_real_tshark_display_filter_beyond_limit_and_details_search(self, tmp_path: Path) -> None:
@@ -1195,6 +1197,7 @@ class TestWave1SandboxCacheStreamingAndNative:
             == ""
         )
 
+    @pytest.mark.real_wireshark
     @pytest.mark.skipif(shutil.which("tshark") is None, reason="requires installed tshark")
     @pytest.mark.asyncio
     async def test_real_tshark_packet_list_has_no_host_baseline_stderr(self, tmp_path: Path) -> None:

@@ -1,5 +1,6 @@
-"""Shared fixtures for Wireshark MCP tests."""
+"""Shared fixtures and enforcement hooks for Wireshark MCP tests."""
 
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -10,6 +11,47 @@ from mcp.server import MCPServer
 from mcp.types import CallToolResult, TextContent
 
 from wireshark_mcp.tshark.client import TSharkClient
+
+_NO_SILENT_SKIP_MARKERS = ("real_wireshark", "optional_extras")
+
+
+def _require_real_tools() -> bool:
+    return os.environ.get("WIRESHARK_MCP_REQUIRE_REAL_TOOLS", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _extract_skip_reason(longrepr: Any) -> str:
+    if isinstance(longrepr, tuple) and len(longrepr) >= 3:
+        return str(longrepr[2])
+    return str(longrepr)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_make_collect_report(collector: pytest.Collector):
+    """Forbid module-level skips (e.g., pytest.importorskip) when real tools are required."""
+    outcome = yield
+    report = outcome.get_result()
+    if _require_real_tools() and report.skipped:
+        reason = _extract_skip_reason(report.longrepr)
+        report.outcome = "failed"
+        report.longrepr = (
+            f"Module collection skip forbidden under WIRESHARK_MCP_REQUIRE_REAL_TOOLS=1 ({report.nodeid}): {reason}"
+        )
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]):
+    """Forbid silent skips on real_wireshark / optional_extras tests when real tools are required."""
+    outcome = yield
+    report = outcome.get_result()
+    if (
+        _require_real_tools()
+        and report.skipped
+        and not getattr(report, "wasxfail", None)
+        and any(item.get_closest_marker(marker) is not None for marker in _NO_SILENT_SKIP_MARKERS)
+    ):
+        reason = _extract_skip_reason(report.longrepr)
+        report.outcome = "failed"
+        report.longrepr = f"Silent skip forbidden under WIRESHARK_MCP_REQUIRE_REAL_TOOLS=1 ({item.nodeid}): {reason}"
 
 
 async def call_tool_text(mcp: MCPServer, name: str, arguments: dict[str, Any]) -> str:

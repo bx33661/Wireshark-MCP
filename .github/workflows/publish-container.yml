@@ -24,6 +24,7 @@ jobs:
   publish:
     name: Build and publish multi-platform image
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read  # Required to check out the Dockerfile and documentation.
       packages: write  # Required to push the image and update its visibility in GHCR.
@@ -100,6 +101,27 @@ jobs:
           type=raw,value=latest
         labels: |
           org.opencontainers.image.version=${{ steps.version.outputs.version }}
+
+    - name: Build PyPI release image locally for pre-push smoke
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: .
+        platforms: linux/amd64
+        push: false
+        load: true
+        tags: wireshark-mcp:release-smoke
+        build-args: |
+          WIRESHARK_MCP_VERSION=${{ steps.version.outputs.version }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+    - name: Smoke test PyPI-installed container before pushing
+      run: |
+        test "$(docker run --rm --platform linux/amd64 --entrypoint id wireshark-mcp:release-smoke -u)" = "10001"
+        docker run --rm --platform linux/amd64 wireshark-mcp:release-smoke --version
+        docker run --rm --platform linux/amd64 --entrypoint tshark wireshark-mcp:release-smoke --version
+        docker run --rm --platform linux/amd64 --entrypoint python wireshark-mcp:release-smoke -c "import duckdb"
+        python3 scripts/smoke_container.py --image wireshark-mcp:release-smoke --platform linux/amd64 --timeout 90
 
     - name: Build and push image
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

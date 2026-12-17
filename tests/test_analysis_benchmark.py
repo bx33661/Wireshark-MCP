@@ -42,6 +42,7 @@ def test_summary_keeps_tokens_explicitly_unmeasured() -> None:
     assert summary["token_cost"] is None
 
 
+@pytest.mark.real_wireshark
 @pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not installed")
 @pytest.mark.parametrize("scenario_id", list(MODULE.SCENARIOS))
 def test_native_cli_benchmark_queries_return_expected_facts(scenario_id: str) -> None:
@@ -56,6 +57,7 @@ def test_synthetic_scaling_capture_is_deterministic(tmp_path: Path) -> None:
     assert set(first["facts"]) == set(MODULE.SCENARIOS)
 
 
+@pytest.mark.real_wireshark
 @pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not installed")
 def test_synthetic_scaling_facts_match_native_tshark(tmp_path: Path) -> None:
     capture = tmp_path / "scale.pcap"

@@ -23,6 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: System :: Networking :: Monitoring",
     "Topic :: Security",
     "Typing :: Typed",
@@ -106,6 +107,13 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "--strict-markers"
+markers = [
+    "real_wireshark: tests that execute real Wireshark CLI binaries (tshark, capinfos, editcap, mergecap, text2pcap)",
+    "optional_extras: tests that exercise real optional runtime extras (duckdb, yara-python, geoip2)",
+    "adversarial: black-box security, sandbox, redaction, and filesystem invariant tests",
+]
 
 [tool.coverage.run]
 source = ["wireshark_mcp"]

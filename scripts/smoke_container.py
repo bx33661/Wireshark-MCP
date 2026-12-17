@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.client
 import json
 import os
@@ -133,7 +134,7 @@ def run_smoke(*, image: str, platform: str | None, fixtures_dir: Path, timeout: 
     mcp_url = f"http://127.0.0.1:{port}/mcp"
     container_name = f"wireshark-mcp-smoke-{uuid.uuid4().hex[:10]}"
 
-    with tempfile.TemporaryDirectory(prefix="wireshark-container-smoke-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="wireshark-container-smoke-", ignore_cleanup_errors=True) as tmp:
         tmp_path = Path(tmp)
         results_dir = tmp_path / "results"
         index_dir = tmp_path / "index"
@@ -224,6 +225,17 @@ def run_smoke(*, image: str, platform: str | None, fixtures_dir: Path, timeout: 
             missing_tools = expected_tools - tool_names
             if missing_tools:
                 raise AssertionError(f"Missing expected tools in container tools/list: {sorted(missing_tools)}")
+            forbidden_in_analysis = {
+                "wireshark_capture",
+                "wireshark_export_objects",
+                "wireshark_merge_pcaps",
+                "wireshark_filter_save",
+            }
+            leaked_tools = forbidden_in_analysis & tool_names
+            if leaked_tools:
+                raise AssertionError(
+                    f"Default container analysis profile exposed write/capture tools: {sorted(leaked_tools)}"
+                )
 
             _, _, open_body = _post_mcp(
                 mcp_url,
@@ -285,12 +297,41 @@ def run_smoke(*, image: str, platform: str | None, fixtures_dir: Path, timeout: 
                     f"(is_error={is_error}, files={duckdb_files}): {index_text[:500]}"
                 )
 
+            _, _, agg_body = _post_mcp(
+                mcp_url,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "wireshark_aggregate",
+                        "arguments": {
+                            "pcap_file": f"/captures/{TARGET_FIXTURE}",
+                            "group_by": "ip.src",
+                        },
+                    },
+                },
+                session_id=session_id,
+            )
+            agg_is_error, agg_text = _extract_tool_text(agg_body)
+            agg_payload = json.loads(agg_text)
+            if (
+                agg_is_error
+                or not agg_payload.get("success")
+                or agg_payload.get("coverage", {}).get("source") != "index"
+            ):
+                raise AssertionError(
+                    f"Expected wireshark_aggregate to serve from DuckDB index (is_error={agg_is_error}): "
+                    f"{agg_text[:500]}"
+                )
+
             print(
                 f"Container Streamable HTTP smoke passed: "
                 f"tools={len(tool_names)}, "
                 f"open_file=ok, "
                 f"sandbox_deny=ok, "
-                f"duckdb_index={duckdb_files[0].name}"
+                f"duckdb_index={duckdb_files[0].name}, "
+                f"index_query=ok"
             )
             succeeded = True
         finally:
@@ -306,6 +347,26 @@ def run_smoke(*, image: str, platform: str | None, fixtures_dir: Path, timeout: 
                     print(logs.stdout, file=sys.stderr)
                 if logs.stderr:
                     print(logs.stderr, file=sys.stderr)
+            # Remove container-created files inside bind mounts as uid 10001 (e.g., DuckDB's
+            # 0700 /index/.spill) before removing the container so host cleanup succeeds cleanly.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                subprocess.run(
+                    [
+                        "docker",
+                        "exec",
+                        container_name,
+                        "python",
+                        "-c",
+                        (
+                            "import pathlib, shutil; "
+                            "[shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True) "
+                            "for root in ('/index', '/results') for p in pathlib.Path(root).iterdir()]"
+                        ),
+                    ],
+                    capture_output=True,
+                    check=False,
+                    timeout=15,
+                )
             subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, check=False)
 
 
