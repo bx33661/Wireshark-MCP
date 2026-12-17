@@ -13,6 +13,10 @@ cd Wireshark-MCP
 
 # Install the locked development environment, with the optional capture index
 uv sync --group dev --extra index
+
+# Materialize skill discovery mirrors. Required on Windows when git checks
+# symlinks out as plain files (core.symlinks=false).
+python scripts/sync_skills.py
 ```
 
 Without the `index` extra the capture-index tests are skipped. Tests that call tshark need it on `PATH` (or `WIRESHARK_MCP_TSHARK_PATH`).
