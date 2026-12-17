@@ -8,6 +8,15 @@ import re
 from ._typing import _ClientProtocol
 
 
+def _command_succeeded(result: str) -> bool:
+    """True when a client envelope reports success."""
+    try:
+        payload = json.loads(result)
+    except json.JSONDecodeError:
+        return False
+    return bool(isinstance(payload, dict) and payload.get("success"))
+
+
 class CaptureMixin(_ClientProtocol):
     """Network interface listing and live packet capture."""
 
@@ -18,13 +27,29 @@ class CaptureMixin(_ClientProtocol):
     _RING_PART = re.compile(r"^(filesize|files):(\d{1,9})$")
 
     async def list_interfaces(self) -> str:
-        """List interfaces (-D)."""
+        """List interfaces (-D).
+
+        dumpcap exits without stdout when Npcap is missing. tshark still prints
+        extcap interfaces on stdout and then exits non-zero, so that listing is kept.
+        """
         backend_name = self._select_capture_backend()
         required = self._require_tool(backend_name)
         if not required["success"]:
             return json.dumps(required)
-        backend = self._get_checked_tool_path(backend_name)
-        return await self._run_command([backend, "-D"])
+        result = await self._run_command(
+            [self._get_checked_tool_path(backend_name), "-D"],
+            accept_interface_listing=True,
+        )
+        if _command_succeeded(result):
+            return result
+        if backend_name != "tshark" and self._require_tool("tshark")["success"]:
+            fallback = await self._run_command(
+                [self._get_checked_tool_path("tshark"), "-D"],
+                accept_interface_listing=True,
+            )
+            if _command_succeeded(fallback):
+                return fallback
+        return result
 
     async def capture_packets(
         self,

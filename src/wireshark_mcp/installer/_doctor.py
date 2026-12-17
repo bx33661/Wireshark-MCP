@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess  # nosec B404
+import sys
 from typing import Any, cast
 
 from ..toolchain import (
@@ -17,6 +19,39 @@ from ..toolchain import (
 )
 from ._detection import _detect_wireshark_tool_paths, _get_python_executable
 from ._writer import _build_client_targets_payload, _print_rows, _print_title
+
+
+def _windows_npcap_warning(tool_path: str | None) -> str | None:
+    """Warn when a Windows capture tool cannot load Npcap.
+
+    Missing ``wpcap.dll`` makes ``dumpcap -D`` exit before it prints any interface.
+    The check is skipped when the tool path is not a real file, so diagnostics for
+    configured-but-absent paths stay free of a subprocess.
+    """
+    if sys.platform != "win32" or not tool_path or not os.path.isfile(tool_path):
+        return None
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "stdin": subprocess.DEVNULL,
+        "timeout": 5,
+    }
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if creationflags:
+        kwargs["creationflags"] = creationflags
+    try:
+        completed = subprocess.run([tool_path, "-D"], **kwargs)  # nosec B603
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    details = f"{completed.stderr or ''}\n{completed.stdout or ''}".lower()
+    if completed.returncode != 0 and "wpcap.dll" in details:
+        return (
+            "Npcap (wpcap.dll) is not installed, so local network interfaces cannot be captured. "
+            "Extcap interfaces can still be listed."
+        )
+    return None
 
 
 def _build_doctor_payload(selected_clients: list[str] | None = None) -> dict[str, Any]:
@@ -51,6 +86,12 @@ def _build_doctor_payload(selected_clients: list[str] | None = None) -> dict[str
                 "tshark": bool(detected_tools.get("WIRESHARK_MCP_TSHARK_PATH")),
             }
         )
+        driver_path = detected_tools.get("WIRESHARK_MCP_DUMPCAP_PATH") or detected_tools.get(
+            "WIRESHARK_MCP_TSHARK_PATH"
+        )
+        npcap_warning = _windows_npcap_warning(driver_path)
+        if npcap_warning:
+            warnings.append(npcap_warning)
 
     client_payload = _build_client_targets_payload(selected_clients)
     return {

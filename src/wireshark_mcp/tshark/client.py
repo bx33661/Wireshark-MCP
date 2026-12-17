@@ -31,6 +31,7 @@ from .cache import ResultCache
 logger = logging.getLogger("wireshark_mcp")
 
 _BASELINE_STDERR_CACHE: dict[str, frozenset[str]] = {}
+_INTERFACE_LINE = re.compile(r"^\d+\.\s+\S+", re.MULTILINE)
 
 
 def _get_baseline_stderr_lines(binary_path: str) -> frozenset[str]:
@@ -780,6 +781,8 @@ class WiresharkSuiteClient(
         offset_lines: int = 0,
         timeout: int = 30,
         stream_limit: bool = False,
+        *,
+        accept_interface_listing: bool = False,
     ) -> str:
         """Run command with error handling, validation, timeout, and caching."""
         pcap_file = self._extract_read_file(cmd)
@@ -895,6 +898,16 @@ class WiresharkSuiteClient(
                         proc.returncode,
                         safe_command,
                     )
+                elif accept_interface_listing and _INTERFACE_LINE.search(final_output or ""):
+                    # tshark -D prints extcap interfaces and then exits non-zero when
+                    # Npcap is absent. The interface rows are the result; stderr explains why
+                    # local adapters are missing.
+                    logger.warning(
+                        "Interface list exited %d; keeping stdout rows: %s",
+                        proc.returncode,
+                        safe_command,
+                    )
+                    return self._ok(final_output, error.strip())
                 else:
                     logger.warning("Command failed (exit %d): %s", proc.returncode, safe_command)
                     return json.dumps(
