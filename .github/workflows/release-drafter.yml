@@ -1,0 +1,28 @@
+name: Release Drafter
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-drafter-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  update-release-draft:
+    name: Update release draft
+    if: github.repository == 'bx33661/Wireshark-MCP'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # Required to create and update draft GitHub Releases.
+      pull-requests: read # Required to read merged pull request metadata and changed files.
+    steps:
+      - name: Update draft release
+        uses: release-drafter/release-drafter@219950ee989b0cc9e6515de35a006bb6686309b7 # v8.0.0
+        with:
+          config-name: release-drafter.yml
