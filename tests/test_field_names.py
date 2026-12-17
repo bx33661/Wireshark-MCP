@@ -37,10 +37,23 @@ from wireshark_mcp.tools.registry import ToolRegistry
 pytestmark = pytest.mark.skipif(shutil.which("tshark") is None, reason="tshark not installed")
 
 
+def _run_tshark(*args: str, timeout: int) -> subprocess.CompletedProcess[str]:
+    """Run tshark and decode UTF-8. Locale text mode breaks on Chinese Windows."""
+    return subprocess.run(
+        ["tshark", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
 @pytest.fixture(scope="module")
 def tshark_fields() -> frozenset[str]:
     """Every field name tshark will accept after `-e`."""
-    out = subprocess.run(["tshark", "-G", "fields"], capture_output=True, text=True, timeout=120).stdout
+    completed = _run_tshark("-G", "fields", timeout=120)
+    out = completed.stdout or ""
     names: set[str] = set()
     for line in out.splitlines():
         parts = line.split("\t")
@@ -60,10 +73,12 @@ def tshark_fields() -> frozenset[str]:
         "_ws.col.Length",
         "_ws.col.Info",
     }
-    probe = subprocess.run(
-        ["tshark", "-r", os.devnull, "-T", "fields", *[a for f in sorted(column_fields) for a in ("-e", f)]],
-        capture_output=True,
-        text=True,
+    probe = _run_tshark(
+        "-r",
+        os.devnull,
+        "-T",
+        "fields",
+        *[a for f in sorted(column_fields) for a in ("-e", f)],
         timeout=30,
     )
     assert "aren't valid" not in probe.stderr, f"tshark rejected a column pseudo-field: {probe.stderr.strip()}"
@@ -183,12 +198,7 @@ def test_display_filters_are_accepted_by_tshark(tshark_fields: frozenset[str]) -
 
     bad: list[str] = []
     for display_filter in sorted(client.filters_applied()):
-        probe = subprocess.run(
-            ["tshark", "-Y", display_filter, "-r", os.devnull],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        probe = _run_tshark("-Y", display_filter, "-r", os.devnull, timeout=30)
         # An unparseable filter is reported before the (invalid) capture file is read.
         if "isn't a valid display filter" in probe.stderr or "Unexpected end of filter" in probe.stderr:
             bad.append(f"{display_filter}: {probe.stderr.strip().splitlines()[0]}")

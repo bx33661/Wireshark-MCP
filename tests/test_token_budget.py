@@ -19,7 +19,7 @@ def _collect_tool_docstrings() -> list[tuple[str, str]]:
 
     for py_file in sorted(TOOLS_DIR.glob("*.py")):
         try:
-            tree = ast.parse(py_file.read_text())
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
         except SyntaxError:
             continue
 
