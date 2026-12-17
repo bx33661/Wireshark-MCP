@@ -1,5 +1,7 @@
 """Tests for capture tools."""
 
+import json
+
 import pytest
 from conftest import MockTSharkClient
 
@@ -11,6 +13,62 @@ class TestListInterfaces:
     async def test_calls_tshark_d(self, mock_client: MockTSharkClient) -> None:
         result = await mock_client.list_interfaces()
         assert "-D" in result
+        assert mock_client._last_accept_interface_listing is True
+
+    @pytest.mark.asyncio
+    async def test_dumpcap_npcap_failure_falls_back_to_tshark_listing(self) -> None:
+        dumpcap_error = json.dumps(
+            {
+                "success": False,
+                "error": {
+                    "type": "ExecutionError",
+                    "message": "Command failed with exit code 2",
+                    "details": "wpcap.dll",
+                },
+            }
+        )
+        tshark_listing = json.dumps(
+            {
+                "success": True,
+                "data": "1. ciscodump (Cisco remote capture)\n",
+                "stderr": "tshark: Unable to load Npcap (wpcap.dll)",
+            }
+        )
+
+        class Scripted(MockTSharkClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self._scripted = [dumpcap_error, tshark_listing]
+
+            async def _run_command(self, cmd: list[str], *_args: object, **_kwargs: object) -> str:
+                self._commands.append(list(cmd))
+                self._last_cmd = cmd
+                return self._scripted.pop(0)
+
+        client = Scripted()
+        payload = json.loads(await client.list_interfaces())
+
+        assert payload["success"] is True
+        assert "ciscodump" in payload["data"]
+        assert [cmd[0] for cmd in client._commands] == ["dumpcap", "tshark"]
+        assert all(cmd[-1] == "-D" for cmd in client._commands)
+
+    @pytest.mark.asyncio
+    async def test_interface_listing_keeps_the_error_when_neither_backend_prints_rows(self) -> None:
+        failure = json.dumps(
+            {"success": False, "error": {"type": "ExecutionError", "message": "Command failed with exit code 2"}}
+        )
+
+        class Scripted(MockTSharkClient):
+            async def _run_command(self, cmd: list[str], *_args: object, **_kwargs: object) -> str:
+                self._commands.append(list(cmd))
+                return failure
+
+        client = Scripted()
+        payload = json.loads(await client.list_interfaces())
+
+        assert payload["success"] is False
+        assert [cmd[0] for cmd in client._commands] == ["dumpcap", "tshark"]
 
 
 class TestCapturePackets:

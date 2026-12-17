@@ -25,7 +25,7 @@ from wireshark_mcp.installer import (
     print_install_doctor,
     print_mcp_config,
 )
-from wireshark_mcp.installer._doctor import _build_doctor_payload
+from wireshark_mcp.installer._doctor import _build_doctor_payload, _windows_npcap_warning
 
 
 class TestPythonEnvDetection:
@@ -458,6 +458,33 @@ class TestMachineReadableOutput:
             payload = _build_doctor_payload()
 
         assert payload["capture_backend"] == expected
+
+    def test_doctor_reports_missing_npcap_from_the_capture_probe(self, monkeypatch):
+        monkeypatch.setattr(
+            "wireshark_mcp.installer._doctor._windows_npcap_warning",
+            lambda _path: "Npcap (wpcap.dll) is not installed, so local network interfaces cannot be captured.",
+        )
+        fake_tools = {
+            "WIRESHARK_MCP_TSHARK_PATH": "/opt/tools/tshark",
+            "WIRESHARK_MCP_CAPINFOS_PATH": None,
+            "WIRESHARK_MCP_MERGECAP_PATH": None,
+            "WIRESHARK_MCP_EDITCAP_PATH": None,
+            "WIRESHARK_MCP_DUMPCAP_PATH": "/opt/tools/dumpcap",
+            "WIRESHARK_MCP_TEXT2PCAP_PATH": None,
+        }
+        with (
+            patch("wireshark_mcp.installer._clients._get_client_configs", return_value={}),
+            patch("wireshark_mcp.installer._doctor._detect_wireshark_tool_paths", return_value=fake_tools),
+        ):
+            payload = _build_doctor_payload()
+
+        assert any("wpcap.dll" in warning for warning in payload["warnings"])
+
+    def test_windows_npcap_warning_skips_absent_tools(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("wireshark_mcp.installer._doctor.sys.platform", "win32")
+        assert _windows_npcap_warning(str(tmp_path / "missing-dumpcap.exe")) is None
+        monkeypatch.setattr("wireshark_mcp.installer._doctor.sys.platform", "linux")
+        assert _windows_npcap_warning(str(tmp_path / "missing-dumpcap.exe")) is None
 
 
 class TestPlatformConfigs:

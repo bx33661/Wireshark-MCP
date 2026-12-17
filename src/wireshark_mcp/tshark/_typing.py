@@ -52,6 +52,8 @@ class _ClientProtocol(Protocol):
         offset_lines: int = 0,
         timeout: int = 30,
         stream_limit: bool = False,
+        *,
+        accept_interface_listing: bool = False,
     ) -> str: ...
     async def _stream_field_rows(
         self,

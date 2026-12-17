@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- `wireshark_list_interfaces` keeps extcap interfaces when Npcap is missing. `dumpcap -D` exits with an empty list in that case; the tool asks `tshark -D` next and returns the interfaces it printed, along with the Npcap error. `wireshark-mcp doctor` reports the same missing driver on Windows.
 - On Windows, when a capture file exists but tshark says it does not, and the path is longer than the legacy MAX_PATH limit of 259 characters, the error explains that limit. tshark 4.6 does not open these paths, including with a `\\?\` prefix.
 - `wireshark_filter_save`, `wireshark_extract_frames`, `wireshark_editcap_trim`, `wireshark_editcap_time_shift`, `wireshark_editcap_deduplicate`, and `wireshark_merge_pcaps` could overwrite an input capture if the output referred to the same file. They now reject that output before running the external command.
 - `wireshark_yara_scan` with `dest_dir` overwrote files of the same name already in that directory, such as objects exported from another capture (regression in 4.1.0). It now keeps them, saves the new file as `name(N).ext`, and reports the saved name as `saved_as` in each finding's `details`.
@@ -15,6 +16,7 @@
 
 ### 修复
 
+- 未安装 Npcap 时，`wireshark_list_interfaces` 仍会返回 extcap 接口。此时 `dumpcap -D` 会直接退出且列表为空；该工具会再调用 `tshark -D`，返回它已经打印出的接口，并附上 Npcap 错误。`wireshark-mcp doctor` 在 Windows 上也会报告缺少这个驱动。
 - 在 Windows 上，抓包文件存在但 tshark 称其不存在，且路径超过传统 MAX_PATH 上限（259 个字符）时，错误会说明这个限制。tshark 4.6 打不开这类路径，加上 `\\?\` 前缀也不行。
 - `wireshark_filter_save`、`wireshark_extract_frames`、`wireshark_editcap_trim`、`wireshark_editcap_time_shift`、`wireshark_editcap_deduplicate` 和 `wireshark_merge_pcaps` 在输出路径指向输入抓包文件时可能覆盖该输入文件。现在这些工具会在运行外部命令前拒绝此类输出。
 - `wireshark_yara_scan` 在指定 `dest_dir` 时会覆盖该目录中的同名文件，例如从其他抓包文件导出的对象（4.1.0 引入的回归）。现在会保留已有文件，将新文件保存为 `name(N).ext`，并在每条发现的 `details` 中通过 `saved_as` 给出实际保存的文件名。
