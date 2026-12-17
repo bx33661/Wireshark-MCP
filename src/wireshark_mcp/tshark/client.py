@@ -87,9 +87,9 @@ def _windows_long_path_mismatch(cmd: list[str], diagnostics: str) -> str | None:
             continue
         try:
             path = Path(arg)
+            if len(str(path)) <= _WINDOWS_MAX_PATH or not path.is_file():
+                continue
         except (OSError, ValueError):
-            continue
-        if len(str(path)) <= _WINDOWS_MAX_PATH or not path.is_file():
             continue
         return (
             f"The file exists, but tshark could not open it. The path is {len(str(path))} characters, "
