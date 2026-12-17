@@ -65,6 +65,37 @@ def _get_baseline_stderr_lines(binary_path: str) -> frozenset[str]:
     return lines
 
 
+_WINDOWS_MAX_PATH = 259
+
+
+def _windows_long_path_mismatch(cmd: list[str], diagnostics: str) -> str | None:
+    """Explain tshark reporting a visible file as missing on Windows.
+
+    Wireshark 4.6 still stops at the legacy MAX_PATH limit. Prefixing ``\\\\?\\``
+    does not help: tshark collapses that form and reports the file missing.
+    """
+    if sys.platform != "win32":
+        return None
+    lowered = diagnostics.lower()
+    if "doesn't exist" not in lowered and "does not exist" not in lowered:
+        return None
+    for arg in cmd[1:]:
+        if not arg or arg.startswith("-"):
+            continue
+        try:
+            path = Path(arg)
+        except (OSError, ValueError):
+            continue
+        if len(str(path)) <= _WINDOWS_MAX_PATH or not path.is_file():
+            continue
+        return (
+            f"The file exists, but tshark could not open it. The path is {len(str(path))} characters, "
+            "past the legacy Windows MAX_PATH limit of 259. Current tshark builds do not open these "
+            "paths, including paths prefixed with \\\\?\\."
+        )
+    return None
+
+
 class _StreamByteLimitError(Exception):
     """Internal signal raised when bounded streaming exceeds its byte ceiling."""
 
@@ -897,13 +928,15 @@ class WiresharkSuiteClient(
                     )
                 else:
                     logger.warning("Command failed (exit %d): %s", proc.returncode, safe_command)
+                    diagnostics = self._redact_diagnostics(error or final_output, cmd)
+                    long_path = _windows_long_path_mismatch(cmd, diagnostics)
                     return json.dumps(
                         {
                             "success": False,
                             "error": {
                                 "type": "ExecutionError",
-                                "message": f"Command failed with exit code {proc.returncode}",
-                                "details": self._redact_diagnostics(error or final_output, cmd),
+                                "message": long_path or f"Command failed with exit code {proc.returncode}",
+                                "details": diagnostics,
                             },
                         }
                     )
