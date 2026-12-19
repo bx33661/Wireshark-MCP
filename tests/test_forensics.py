@@ -1,5 +1,6 @@
 """Tests for forensics tools."""
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -49,7 +50,37 @@ class TestFileSignatureScan:
 
         mock_client.search_packet_contents = always_error  # type: ignore[method-assign]
         out = json.loads(await _scan_tool(mock_client)("x.pcap"))
-        assert "No embedded files detected" in out["data"]
+        assert out["success"] is False
+        assert out["error"]["message"] == "boom"
+
+    @pytest.mark.asyncio
+    async def test_every_search_failing_returns_the_first_search_error(self, mock_client: MockTSharkClient) -> None:
+        from wireshark_mcp.tools.envelope import error_response
+
+        async def pe_fails_last(pcap, pattern, search_type="string", limit=50, scope="bytes"):
+            if pattern == "4d5a":  # PE/EXE magic, the first search, finishes after the others
+                await asyncio.sleep(0.01)
+                return error_response("timed out", error_type="TimeoutError")
+            return error_response("Command failed with exit code 2", error_type="ExecutionError")
+
+        mock_client.search_packet_contents = pe_fails_last  # type: ignore[method-assign]
+        out = json.loads(await _scan_tool(mock_client)("x.pcap"))
+        assert out["error"]["type"] == "TimeoutError"
+
+    @pytest.mark.asyncio
+    async def test_a_failed_search_among_others_is_reported_as_partial(self, mock_client: MockTSharkClient) -> None:
+        from wireshark_mcp.tools.envelope import error_response
+
+        async def pe_fails(pcap, pattern, search_type="string", limit=50, scope="bytes"):
+            if pattern == "4d5a":  # PE/EXE magic
+                return error_response("boom")
+            return success_response("frame.number\t_ws.col.Info\n")
+
+        mock_client.search_packet_contents = pe_fails  # type: ignore[method-assign]
+        out = json.loads(await _scan_tool(mock_client)("x.pcap"))
+        assert out["success"] is True
+        assert out["coverage"]["status"] == "partial"
+        assert out["warnings"] == ["Signature search failed for: PE/EXE"]
 
 
 def _fingerprint_tool(client: MockTSharkClient):

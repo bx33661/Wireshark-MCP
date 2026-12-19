@@ -130,24 +130,27 @@ def make_forensics_tools(client: TSharkClient) -> list[tuple[str, Any]]:
             "JPEG": "ffd8ff",
         }
 
-        async def _search(file_type: str, magic_hex: str) -> tuple[str, int, bool, bool]:
+        async def _search(file_type: str, magic_hex: str) -> tuple[str, int, dict[str, Any] | None, bool]:
             result = await client.search_packet_contents(pcap_file, magic_hex, search_type="hex", limit=50)
             wrapped = parse_tool_result(result)
             if not wrapped["success"]:
-                return file_type, 0, True, False
+                return file_type, 0, wrapped, False
             data = wrapped.get("data", "")
             is_trunc = wrapped.get("truncated") is True
             if not isinstance(data, str):
-                return file_type, 0, False, is_trunc
+                return file_type, 0, None, is_trunc
             body, _, _ = split_paginated_body(data)
             rows = [ln for ln in body.splitlines() if ln.strip()]
-            return file_type, max(0, len(rows) - 1), False, is_trunc
+            return file_type, max(0, len(rows) - 1), None, is_trunc
 
         tasks = [_search(ft, mh) for ft, mh in MAGIC_BYTES.items()]
         results = await asyncio.gather(*tasks)
+        errors = [error for _, _, error, _ in results if error]
+        if len(errors) == len(results):
+            return normalize_tool_result(errors[0])
 
         found = [(ft, hits, is_trunc) for ft, hits, _, is_trunc in results if hits > 0]
-        failed = [ft for ft, _, did_fail, _ in results if did_fail]
+        failed = [ft for ft, _, error, _ in results if error]
         any_truncated = any(is_trunc for _, _, _, is_trunc in results)
         warnings: list[str] = []
         if failed:
