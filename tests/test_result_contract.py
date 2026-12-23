@@ -237,6 +237,31 @@ async def test_call_tool_synchronizes_is_error_flag() -> None:
     assert res_ok.model_dump(by_alias=True)["isError"] is False
 
 
+@pytest.mark.asyncio
+async def test_call_tool_rejects_unknown_arguments() -> None:
+    mcp = WiresharkMCP("test_mcp")
+    calls: list[str] = []
+
+    async def packet_list(pcap_file: str, display_filter: str = "") -> str:
+        calls.append(display_filter)
+        return success_response("rows")
+
+    mcp.add_tool(packet_list, name="packet_list")
+
+    rejected = await mcp.call_tool("packet_list", {"pcap_file": "a.pcap", "filter": "dns"})
+    assert isinstance(rejected, CallToolResult)
+    assert rejected.is_error is True
+    error = json.loads(rejected.content[0].text)["error"]
+    assert error["type"] == "InvalidParameter"
+    assert error["message"] == "Unknown arguments for packet_list: filter. Accepted: pcap_file, display_filter"
+    assert calls == []
+
+    accepted = await mcp.call_tool("packet_list", {"pcap_file": "a.pcap", "display_filter": "dns"})
+    assert isinstance(accepted, CallToolResult)
+    assert accepted.is_error is False
+    assert calls == ["dns"]
+
+
 def test_cap_result_text_long_error_preserves_valid_json() -> None:
     raw_error = error_response(
         "Fatal syntax error in filter: tcp.port == 80 and invalid",
