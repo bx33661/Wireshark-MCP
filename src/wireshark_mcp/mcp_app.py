@@ -33,6 +33,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, InputRequiredResult, TextContent
 
 from .tool_annotations import annotations_for
+from .tools.envelope import error_response
 from .tools.formatting import format_leading_lines, smart_truncate, split_paginated_body
 
 if TYPE_CHECKING:
@@ -579,7 +580,18 @@ class WiresharkMCP(MCPServer):
         arguments: dict[str, Any],
         context: Context[Any, Any] | None = None,
     ) -> CallToolResult | InputRequiredResult:
-        result = await super().call_tool(name, arguments, context)
+        tool = self._tool_manager.get_tool(name)
+        accepted = tool.parameters.get("properties", {}) if tool else arguments
+        unknown = [key for key in arguments if key not in accepted]
+        result: CallToolResult | InputRequiredResult
+        if unknown:
+            # The SDK drops unknown arguments, so a misspelled filter would run unfiltered.
+            message = f"Unknown arguments for {name}: {', '.join(unknown)}. Accepted: {', '.join(accepted) or 'none'}"
+            result = CallToolResult(
+                content=[TextContent(type="text", text=error_response(message, "InvalidParameter"))]
+            )
+        else:
+            result = await super().call_tool(name, arguments, context)
         if isinstance(result, CallToolResult):
             # Check is_error on original content BEFORE capping
             is_error = bool(getattr(result, "is_error", False))
